@@ -15,6 +15,9 @@ button, input, select { font:inherit; }
 progress { width:100%; }
 body.ham { border-top:.5rem solid var(--ham); }
 #log { font-size:.875rem; white-space:pre-wrap; }
+canvas { width:100%; height:100%; object-fit:contain; }
+#bank a { display:inline-block; margin:.25rem; text-align:center; font-size:.75rem; }
+#bank img { display:block; width:8rem; }
 </style>
 <h1>NRF905 SSTV</h1>
 <fieldset>
@@ -26,30 +29,204 @@ body.ham { border-top:.5rem solid var(--ham); }
     <select id="freq"><option value="113">433.7 MHz digital</option><option value="157">438.1 MHz digital</option><option value="81">430.5 MHz digital</option></select>
   </span>
 </fieldset>
-<div id="screen">No image yet</div>
+<div id="screen"><canvas id="view" width="320" height="240" aria-label="Incoming picture"></canvas></div>
 <progress id="bar" value="0" max="1"></progress>
 <fieldset>
-  <input type="file" id="file">
-  <label><input type="checkbox" id="shrink" checked> Shrink to 320 px</label>
+  <input type="file" id="file" accept="image/*">
+  <label>Size <select id="size"><option value="160">160 px (fast)</option><option value="320" selected>320 px</option></select></label>
+  <label>Passes <select id="passes"><option>1</option><option selected>2</option><option>3</option></select></label>
   <button id="send" disabled>Send</button>
+  <button id="stop" hidden>Stop</button>
+  <label><input type="checkbox" id="beacon"> Beacon every <input id="every" type="number" min="1" value="5" size="3"> min</label>
 </fieldset>
+<div id="warn" role="alert"></div>
+<div id="bank"></div>
 <div id="log" role="log"></div>
 <script>
-const FRAME = 32, CHUNK = 25, START = 1, DATA = 2, ACK_START = 3, ACK_DATA = 4, CFG = 9, ID = 10;
+const FRAME = 32, CHUNK = 25, CFG = 9, ID = 10, PIC = 11;
+const AIR = 0.0063;          // seconds on air per packet
 const $ = id => document.getElementById(id);
 const log = t => { $('log').textContent = t + '\n' + $('log').textContent; };
-const enc = new TextEncoder();
-let writer, waiter, busy = false, rx = null, buf = [], rxTimer;
+const enc = new TextEncoder(), sleep = ms => new Promise(r => setTimeout(r, ms));
+let writer, confirmed, busy = false, stop = false, rx = null, buf = [], rxTimer, heard = '', sent = [], lastBeacon = 0;
 
+// ---- Codec: each 8x8 block is 11 bytes and decodes on its own ----
+const COS = [...Array(8)].map((_, u) => [...Array(8)].map((_, x) => Math.sqrt((u ? 2 : 1) / 8) * Math.cos((2 * x + 1) * u * Math.PI / 16)));
+const ZIG = [1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19];
+const clamp = (v, max) => Math.max(0, Math.min(max, Math.round(v)));
+const step = i => i < 5 ? 6 : 4;
+function encodeBlock(rgba, width, bx, by) {
+  const Y = []; let cb = 0, cr = 0;
+  for (let i = 0; i < 64; i++) {
+    const o = 4 * ((by * 8 + (i >> 3)) * width + bx * 8 + (i & 7));
+    const [r, g, b] = [rgba[o], rgba[o + 1], rgba[o + 2]];
+    const y = 0.299 * r + 0.587 * g + 0.114 * b;
+    Y.push(y); cb += (b - y) * 0.564; cr += (r - y) * 0.713;
+  }
+  const out = new Uint8Array(11); let pos = 0;
+  const put = (v, n) => { while (n--) { out[pos >> 3] |= (v >> n & 1) << (7 - pos % 8); pos++; } };
+  put(clamp(Y.reduce((a, b) => a + b) / 128, 127), 7);
+  put(clamp((cb / 64 + 128) / 4, 63), 6);
+  put(clamp((cr / 64 + 128) / 4, 63), 6);
+  ZIG.forEach((z, i) => {
+    let c = 0;
+    for (let k = 0; k < 64; k++) c += Y[k] * COS[z >> 3][k >> 3] * COS[z & 7][k & 7];
+    const q = Math.min(7, Math.round(Math.sqrt(Math.abs(c) / step(i))));
+    put(7 + Math.sign(c) * q, 4);
+  });
+  return out;
+}
+function decodeBlock(d) {
+  let pos = 0;
+  const get = n => { let v = 0; while (n--) { v = v << 1 | (d[pos >> 3] >> (7 - pos % 8) & 1); pos++; } return v; };
+  const y = get(7) * 2, cb = get(6) * 4 - 128, cr = get(6) * 4 - 128;
+  const ac = ZIG.map((z, i) => { const q = get(4) - 7; return [z, Math.sign(q) * q * q * step(i)]; });
+  const Y = [...Array(64)].map((_, k) => ac.reduce((s, [z, c]) => s + c * COS[z >> 3][k >> 3] * COS[z & 7][k & 7], y));
+  return { Y, mean: [y, cb, cr] };
+}
+function rgb(y, cb, cr) { const r = y + cr / 0.713, b = y + cb / 0.564; return [r, (y - 0.299 * r - 0.114 * b) / 0.587, b, 255]; }
+// Scatter blocks over the picture, so losses become small holes.
+function order(n) {
+  const gcd = (a, b) => b ? gcd(b, a % b) : a;
+  let s = Math.floor(n * 0.618) || 1;
+  while (gcd(s, n) > 1) s++;
+  return j => j * s % n;
+}
+
+// ---- Receive ----
+function paint(bx, by, pixel) {
+  const img = new ImageData(8, 8);
+  for (let k = 0; k < 64; k++) img.data.set(pixel(k), k * 4);
+  $('view').getContext('2d').putImageData(img, bx * 8, by * 8);
+}
+function conceal() {        // guess missing blocks from their neighbours
+  const { w, h, got } = rx, known = got.map(b => b && b.mean);
+  for (let changed = true; changed;) {
+    changed = false;
+    const next = known.slice();
+    known.forEach((m, i) => {
+      if (m) return;
+      const near = [i % w && i - 1, i % w < w - 1 && i + 1, i - w, i + w].map(j => j !== false && known[j]).filter(Boolean);
+      if (!near.length) return;
+      next[i] = [0, 1, 2].map(c => near.reduce((s, v) => s + v[c], 0) / near.length);
+      changed = true;
+    });
+    next.forEach((v, i) => known[i] = v);
+  }
+  known.forEach((m, i) => { if (m && !got[i]) paint(i % w, i / w | 0, () => rgb(...m)); });
+}
+function finish() {
+  clearTimeout(rxTimer);
+  if (!rx || rx.done) return;
+  rx.done = true;
+  conceal();
+  const pct = Math.round(100 * rx.count / rx.got.length);
+  const a = document.createElement('a'), img = new Image();
+  a.href = img.src = $('view').toDataURL('image/png');
+  a.download = `${heard || 'sstv'}_${Date.now()}.png`;
+  img.alt = 'Received picture';
+  a.append(img, `${heard} ${pct}% - save`);
+  $('bank').prepend(a);
+}
+async function handle(f) {
+  if (f.kind === CFG && confirmed) return confirmed();
+  if (f.kind === ID) { heard = new TextDecoder().decode(new Uint8Array(f.data)).replace('DE ', ''); return log('Station: ' + heard); }
+  if (f.kind !== PIC || busy || f.data.length !== 25) return;
+  const [id, w, h] = f.data;
+  if (!w || !h || w > 40 || h > 40) return;
+  const key = [id, w, h].join();
+  if (!rx || rx.key !== key) {
+    finish();
+    rx = { key, w, h, got: Array(w * h).fill(null), count: 0, at: order(w * h), painted: 0 };
+    $('view').width = w * 8; $('view').height = h * 8;
+  }
+  rx.done = false;
+  for (let n = 0; n < 2; n++) {
+    const j = f.seq * 2 + n;
+    if (j >= w * h) break;
+    const i = rx.at(j);
+    if (rx.got[i]) continue;
+    const b = rx.got[i] = decodeBlock(f.data.slice(3 + n * 11, 14 + n * 11));
+    rx.count++;
+    paint(i % w, i / w | 0, k => rgb(b.Y[k], b.mean[1], b.mean[2]));
+  }
+  $('bar').value = rx.count / (w * h);
+  if (Date.now() - rx.painted > 500) { conceal(); rx.painted = Date.now(); }
+  clearTimeout(rxTimer);
+  rxTimer = setTimeout(finish, 3000);
+}
+
+// ---- Send ----
+function dutyCheck() {
+  sent = sent.filter(t => Date.now() - t < 3600000);
+  const pct = sent.length * AIR / 36;
+  const loud = !$('ham').checked && +$('power').value > 0;
+  $('warn').textContent = loud ? `Above 1 mW on licence-free 433 MHz: stay under 10% duty cycle (last hour ${pct.toFixed(1)}%).` : '';
+  return !loud || pct < 10;
+}
+async function identify() {
+  if ($('ham').checked) await transmit(ID, 0, enc.encode('DE ' + $('call').value.trim().toUpperCase()).slice(0, CHUNK));
+  await sleep(30);
+}
+async function sendPicture() {
+  const file = $('file').files[0];
+  if (!writer || busy) return;
+  if (!file) return log('Choose a picture first');
+  if ($('ham').checked && !$('call').value.trim()) return log('HAM mode needs your callsign');
+  if (!dutyCheck()) return log('Not sent: 10% duty cycle reached. Lower the power or wait.');
+  busy = true; stop = false; $('stop').hidden = false;
+  try {
+    const bmp = await createImageBitmap(file), k = +$('size').value / Math.max(bmp.width, bmp.height);
+    const w = Math.max(1, Math.round(bmp.width * k / 8)), h = Math.max(1, Math.round(bmp.height * k / 8));
+    const c = new OffscreenCanvas(w * 8, h * 8), ctx = c.getContext('2d');
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    const px = ctx.getImageData(0, 0, c.width, c.height).data;
+    const at = order(w * h), blocks = [];
+    for (let i = 0; i < w * h; i++) blocks[i] = encodeBlock(px, c.width, i % w, i / w | 0);
+    const id = Math.random() * 256 | 0, packets = Math.ceil(w * h / 2), total = packets * +$('passes').value;
+    await identify();
+    for (let n = 0; n < total && !stop; n++) {
+      const p = n % packets, data = new Uint8Array(25);
+      data.set([id, w, h]);
+      data.set(blocks[at(p * 2)], 3);
+      if (p * 2 + 1 < w * h) data.set(blocks[at(p * 2 + 1)], 14);
+      await transmit(PIC, p, data);
+      sent.push(Date.now());
+      $('bar').value = (n + 1) / total;
+      if (n % 100 === 0 && !dutyCheck()) { log('Stopped at the duty-cycle limit'); break; }
+      await sleep(25);     // the modem cannot queue more
+    }
+    await identify();
+    log('Picture sent');
+  } catch (e) { log(e.message); }
+  busy = false; $('stop').hidden = true; dutyCheck();
+}
+$('send').onclick = sendPicture;
+$('stop').onclick = () => { stop = true; $('beacon').checked = false; };
+$('beacon').onchange = () => { lastBeacon = 0; };
+setInterval(() => {
+  if (!$('beacon').checked || busy || !writer) return;
+  if (Date.now() - lastBeacon < Math.max(1, +$('every').value) * 60000) return;
+  lastBeacon = Date.now();
+  sendPicture();
+}, 1000);
+
+// ---- Modem ----
+async function configure() {
+  document.body.classList.toggle('ham', $('ham').checked);
+  $('hamopts').hidden = !$('ham').checked;
+  dutyCheck();
+  if (!writer || busy) return;
+  const ch = $('ham').checked ? +$('freq').value : 108;
+  const ok = new Promise(r => { confirmed = () => r(true); setTimeout(r, 600, false); });
+  await transmit(CFG, 0, [ch, +$('power').value]);
+  log(await ok ? `Modem set to ${(422.4 + ch / 10).toFixed(1)} MHz` : 'Modem did not confirm settings. Flash the patched firmware.');
+}
+for (const id of ['ham', 'freq', 'power', 'call']) $(id).onchange = configure;
 function crc16(d) {
   let c = 0xFFFF;
   for (const b of d) { c ^= b << 8; for (let i = 0; i < 8; i++) c = (c & 0x8000 ? (c << 1) ^ 0x1021 : c << 1) & 0xFFFF; }
   return c;
-}
-function crc32(d) {
-  let c = ~0;
-  for (const b of d) { c ^= b; for (let i = 0; i < 8; i++) c = (c >>> 1) ^ (0xEDB88320 & -(c & 1)); }
-  return ~c >>> 0;
 }
 async function transmit(kind, seq = 0, data = []) {
   const f = new Uint8Array(FRAME);
@@ -68,103 +245,6 @@ async function feed(bytes) {
     await handle({ kind: f[1], seq: f[2] | f[3] << 8, data: f.slice(5, 5 + f[4]) });
   }
 }
-async function handle(f) {
-  if (waiter && f.kind === waiter.kind && f.seq === waiter.seq) return waiter.done(f);
-  if (f.kind === ID) return log('Station: ' + new TextDecoder().decode(new Uint8Array(f.data)));
-  if (busy) return;
-  if (f.kind === START && f.data.length > 8) {
-    const head = f.data.join();
-    if (!rx || rx.head !== head || !rx.next) {
-      const v = new DataView(new Uint8Array(f.data).buffer);
-      const name = new TextDecoder().decode(new Uint8Array(f.data.slice(8))).replace(/[^\w.-]/g, '_');
-      rx = { head, name, size: v.getUint32(0, true), crc: v.getUint32(4, true), data: [], next: 0, status: 0 };
-      log('Receiving ' + name);
-    }
-    await transmit(ACK_START);
-  } else if (f.kind === DATA && rx) {
-    if (f.seq === rx.next && !rx.status) {
-      rx.data.push(...f.data);
-      rx.next++;
-      $('bar').value = rx.data.length / rx.size;
-      if (rx.data.length >= rx.size) {
-        rx.status = rx.data.length === rx.size && crc32(rx.data) === rx.crc ? 1 : 2;
-        if (rx.status === 1) show(rx.name, new Uint8Array(rx.data)); else log('Damaged file, discarded');
-        setTimeout(identify, 3000);
-      }
-    }
-    if (f.seq < rx.next) await transmit(ACK_DATA, f.seq, [rx.status]);
-  }
-  clearTimeout(rxTimer);
-  rxTimer = setTimeout(() => { if (rx && !rx.status) log('Incoming transfer timed out'); rx = null; }, 15000);
-}
-function show(name, bytes) {
-  const ext = name.split('.').pop().toLowerCase();
-  const type = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp' }[ext];
-  const url = URL.createObjectURL(new Blob([bytes], { type: type || 'application/octet-stream' }));
-  if (type) { const img = new Image(); img.src = url; img.alt = name; $('screen').replaceChildren(img); }
-  const a = document.createElement('a');
-  a.href = url; a.download = name; a.textContent = 'Save ' + name;
-  $('log').prepend(a, '\n');
-}
-function request(kind, seq, data, ack, tries = 50) {
-  return new Promise((resolve, reject) => {
-    let timer;
-    const attempt = async () => {
-      if (!tries--) { waiter = null; return reject(new Error('No answer. Is the other side connected?')); }
-      timer = setTimeout(attempt, 200);
-      try { await transmit(kind, seq, data); } catch (e) { clearTimeout(timer); reject(e); }
-    };
-    waiter = { kind: ack, seq, done: f => { clearTimeout(timer); waiter = null; resolve(f); } };
-    attempt();
-  });
-}
-async function identify() {
-  if (writer && $('ham').checked) await transmit(ID, 0, enc.encode('DE ' + $('call').value.toUpperCase()).slice(0, CHUNK));
-}
-async function configure() {
-  if ($('ham').checked && !$('call').value.trim()) log('Enter your callsign before sending in HAM mode');
-  document.body.classList.toggle('ham', $('ham').checked);
-  $('hamopts').hidden = !$('ham').checked;
-  if (!writer || busy) return;
-  const ch = $('ham').checked ? +$('freq').value : 108;
-  try {
-    await request(CFG, 0, [ch, +$('power').value], CFG, 3);
-    log(`Modem set to ${(422.4 + ch / 10).toFixed(1)} MHz`);
-  } catch { log('Modem did not confirm settings. Flash the patched firmware.'); }
-}
-async function prepare(file) {
-  if (!$('shrink').checked || !file.type.startsWith('image/')) return [file.name, new Uint8Array(await file.arrayBuffer())];
-  const bmp = await createImageBitmap(file), k = Math.min(1, 320 / Math.max(bmp.width, bmp.height));
-  const c = new OffscreenCanvas(Math.round(bmp.width * k), Math.round(bmp.height * k));
-  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-  const blob = await c.convertToBlob({ type: 'image/jpeg', quality: 0.6 });
-  return [file.name.replace(/\.\w+$/, '') + '.jpg', new Uint8Array(await blob.arrayBuffer())];
-}
-async function sendFile(name, bytes) {
-  if (!bytes.length || bytes.length > CHUNK * 65535) throw new Error('File is empty or too big');
-  const head = new Uint8Array(8), v = new DataView(head.buffer);
-  v.setUint32(0, bytes.length, true);
-  v.setUint32(4, crc32(bytes), true);
-  await identify();
-  await request(START, 0, [...head, ...enc.encode(name).slice(-(CHUNK - 8))], ACK_START);
-  let status = 0, t = Date.now();
-  for (let i = 0; i * CHUNK < bytes.length; i++) {
-    status = (await request(DATA, i, bytes.slice(i * CHUNK, (i + 1) * CHUNK), ACK_DATA)).data[0];
-    $('bar').value = Math.min(1, (i + 1) * CHUNK / bytes.length);
-  }
-  await identify();
-  if (status !== 1) throw new Error('Receiver got a damaged file');
-  log(`Sent ${name}, ${bytes.length} bytes in ${Math.round((Date.now() - t) / 1000)} s`);
-}
-$('send').onclick = async () => {
-  const file = $('file').files[0];
-  if (!file) return log('Choose a file first');
-  if ($('ham').checked && !$('call').value.trim()) return log('HAM mode needs your callsign');
-  busy = true; $('send').disabled = true;
-  try { await sendFile(...await prepare(file)); } catch (e) { log(e.message); }
-  busy = false; $('send').disabled = false;
-};
-for (const id of ['ham', 'freq', 'power', 'call']) $(id).onchange = configure;
 $('connect').onclick = async () => {
   if (!navigator.serial) return log('This browser has no Web Serial. Use Chrome or Edge.');
   try {
