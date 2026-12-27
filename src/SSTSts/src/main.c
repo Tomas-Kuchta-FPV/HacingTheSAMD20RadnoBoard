@@ -1,4 +1,6 @@
-/* NRF905 test firmware: TX (buttons) or RX, with SPI self-test */
+/* NRF905 <-> UART modem. Same firmware on both boards.
+   Serial -> radio: 32-byte blocks (a shorter block is zero-padded
+   after 50 ms of silence). Radio -> serial: always 32 bytes. */
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -6,55 +8,42 @@
 #include <string.h>
 #include "definitions.h"
 
-#define IS_RECEIVER   0      /* flash one board with 0, the other with 1 */
-#define PAYLOAD_SIZE  32
-
-/* CHECK THE CRYSTAL on your module and pick the matching value:
-   4MHz 0xC0, 8MHz 0xC8, 12MHz 0xD0, 16MHz 0xD8, 20MHz 0xE0 (CRC16 on) */
-#define CFG_CRC_XOF   0xD8
+#define BLOCK        32
+#define IDLE_MS      50
+#define CFG_CRC_XOF  0xD8   /* 16 MHz crystal, CRC16 */
 
 #define ADDR 0xD4, 0xA1, 0x5C, 0x3B
 static const uint8_t address[4] = { ADDR };
 static const uint8_t config[10] = {
-    0x6C,           /* CH_NO: 433.2 MHz */
-    0x00,           /* HFREQ=0, lowest TX power (-10 dBm) */
-    0x44,           /* 4-byte TX and RX address */
-    PAYLOAD_SIZE,   /* RX payload width */
-    PAYLOAD_SIZE,   /* TX payload width */
-    ADDR,           /* RX address */
-    CFG_CRC_XOF
+    0x6C, 0x00, 0x44, BLOCK, BLOCK, ADDR, CFG_CRC_XOF
 };
 
-/* One command with CSN framing. tx or rx may be NULL.
-   If MCC set SERCOM4 to interrupt mode, add
-   while (SERCOM4_SPI_IsBusy()) {} after each WriteRead. */
 static void nrf_cmd(uint8_t cmd, const uint8_t *tx, uint8_t *rx, size_t len)
 {
     uint8_t in = 0;
     NRF_CSN_Clear();
     SERCOM4_SPI_WriteRead(&cmd, 1, &in, 1);
-    while (SERCOM4_SPI_IsBusy()) {}      /* wait */
+    while (SERCOM4_SPI_IsBusy()) {}
     for (size_t i = 0; i < len; i++) {
         uint8_t out = tx ? tx[i] : 0;
         SERCOM4_SPI_WriteRead(&out, 1, &in, 1);
-        while (SERCOM4_SPI_IsBusy()) {}  /* wait */
+        while (SERCOM4_SPI_IsBusy()) {}
         if (rx) rx[i] = in;
     }
     NRF_CSN_Set();
 }
 
-static void blink_forever(uint32_t ms)
+static void nrf_listen(void)
 {
-    while (true) {
-        LED_Toggle();
-        SYSTICK_DelayMs(ms);
-    }
+    NRF_TRX_CE_Clear();
+    NRF_TX_EN_Clear();
+    SYSTICK_DelayMs(1);
+    NRF_TRX_CE_Set();
 }
 
 static void nrf_init(void)
 {
-    uint8_t cfg_read[sizeof config];
-    uint8_t addr_read[sizeof address];
+    uint8_t check[sizeof config];
 
     NRF_CSN_Set();
     NRF_TX_EN_Clear();
@@ -62,62 +51,78 @@ static void nrf_init(void)
     NRF_PWR_UP_Set();
     SYSTICK_DelayMs(10);
 
-    nrf_cmd(0x00, config, NULL, sizeof config);     /* W_CONFIG */
-    nrf_cmd(0x22, address, NULL, sizeof address);   /* W_TX_ADDRESS */
+    nrf_cmd(0x00, config, NULL, sizeof config);
+    nrf_cmd(0x22, address, NULL, sizeof address);
+    nrf_cmd(0x10, NULL, check, sizeof check);
 
-    nrf_cmd(0x10, NULL, cfg_read, sizeof cfg_read);     /* R_CONFIG */
-    nrf_cmd(0x23, NULL, addr_read, sizeof addr_read);   /* R_TX_ADDRESS */
-
-    /* Fast blink = SPI or wiring is broken */
-    if (memcmp(cfg_read, config, sizeof config) != 0 ||
-        memcmp(addr_read, address, sizeof address) != 0) {
-        blink_forever(100);   /* breakpoint here, inspect cfg_read */
+    while (memcmp(check, config, sizeof config) != 0) {
+        LED_Toggle();               /* fast blink = radio not answering */
+        SYSTICK_DelayMs(100);
     }
 }
 
-static bool nrf_send(uint8_t value)
+static void nrf_send(const uint8_t *block)
 {
-    uint8_t payload[PAYLOAD_SIZE] = { value };
-    bool done = false;
-
-    nrf_cmd(0x20, payload, NULL, sizeof payload);   /* W_TX_PAYLOAD */
+    NRF_TRX_CE_Clear();
+    nrf_cmd(0x20, block, NULL, BLOCK);
     NRF_TX_EN_Set();
     NRF_TRX_CE_Set();
-
-    for (int i = 0; i < 50 && !done; i++) {         /* packet takes ~7 ms */
+    for (int i = 0; i < 50; i++) {
         SYSTICK_DelayMs(1);
-        done = NRF_DR_Get();
+        if (NRF_DR_Get()) break;    /* packet sent */
     }
-
-    NRF_TRX_CE_Clear();
-    NRF_TX_EN_Clear();
-    return done;
-}
-
-static uint8_t read_button(void)
-{
-    if (!BTN_1_Get()) return 1;
-    if (!BTN_2_Get()) return 2;
-    if (!BTN_3_Get()) return 3;
-    if (!BTN_4_Get()) return 4;
-    return 0;
+    nrf_listen();
 }
 
 int main(void)
 {
+    static uint8_t uart_in[BLOCK];
+    static uint8_t uart_out[BLOCK];
+    uint8_t block[BLOCK];
+    size_t last_count = 0;
+    uint32_t idle = 0;
+
     SYS_Initialize(NULL);
     SYSTICK_TimerStart();
     LED_Clear();
-    //nrf_init();
+    nrf_init();
 
-    /* One long flash = self-test passed */
     LED_Set();
     SYSTICK_DelayMs(1000);
     LED_Clear();
 
-while (true) {
-    SERCOM1_USART_Write((void *)"hello\r\n", 7);
-    SYSTICK_DelayMs(1000);
-}
+    nrf_listen();
+    SERCOM1_USART_Read(uart_in, BLOCK);
+
+    while (true) {
+        /* radio -> serial */
+        if (NRF_DR_Get()) {
+            while (SERCOM1_USART_WriteIsBusy()) {}
+            NRF_TRX_CE_Clear();
+            nrf_cmd(0x24, NULL, uart_out, BLOCK);
+            NRF_TRX_CE_Set();
+            SERCOM1_USART_Write(uart_out, BLOCK);
+            LED_Toggle();
+        }
+
+        /* serial -> radio */
+        size_t count = SERCOM1_USART_ReadCountGet();
+        bool full = !SERCOM1_USART_ReadIsBusy();
+        idle = (count == last_count) ? idle + 1 : 0;
+        last_count = count;
+
+        if (full || (count > 0 && idle >= IDLE_MS)) {
+            size_t len = full ? BLOCK : count;
+            if (!full) SERCOM1_USART_ReadAbort();
+            memset(block, 0, BLOCK);
+            memcpy(block, uart_in, len);
+            SERCOM1_USART_Read(uart_in, BLOCK);   /* listen again first */
+            last_count = 0;
+            idle = 0;
+            nrf_send(block);
+        }
+
+        SYSTICK_DelayMs(1);
+    }
     return EXIT_FAILURE;
 }
