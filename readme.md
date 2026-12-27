@@ -26,7 +26,8 @@ RE can be found in `ReverseEngineering.md`
 2. Install OpenOCD with `dnf install openocd`
 3. Wire it up as decribed in ReverseEngineering.md
 4. Hit compile. The little hammer or ctr+shift+b take not on the output `.elf`/`.hex` file
-5. Flash! refer to *TOOLs Usage.md* Basicaly it's `openocd -f interface/cmsis-dap.cfg -f target/at91samdXX.cfg -c "program {link to binary} verify reset exit"`
+5. Flash! Basicaly it's `openocd -f interface/cmsis-dap.cfg -f target/at91samdXX.cfg -c "program {link to binary} verify reset exit"`
+        I've used `srec_cat dist/default/production/NRF905-Send.X.production.hex -intel -crop 0 0x40000 -o /tmp/flash.hex -intel && openocd -f interface/cmsis-dap.cfg -f target/at91samdXX.cfg -c "program /tmp/flash.hex verify reset exit"`
 6. And that's it
 
 ### With VS code and MPLAB extension - depreciated

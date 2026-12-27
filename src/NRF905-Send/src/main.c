@@ -1,20 +1,4 @@
-/*******************************************************************************
-  Main Source File
-
-  Company:
-    Microchip Technology Inc.
-
-  File Name:
-    main.c
-
-  Summary:
-    NRF905 Driver with Button Control
-
-  Description:
-    Minimal NRF905 transceiver driver using HW SPI (SERCOM4).
-    Sends button index (0-3) when button is pressed.
- *******************************************************************************/
-
+/* NRF905 test firmware: TX (buttons) or RX, with SPI self-test */
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -22,173 +6,144 @@
 #include <string.h>
 #include "definitions.h"
 
-// ============================================================================
-// CONFIGURATION
-// ============================================================================
-#define NRF905_PAYLOAD_SIZE     32
-static const uint8_t NRF_ADDRESS[4] = { 0xff, 0xff, 0xff, 0xff };
-static const uint8_t OUTPUT_POWER = 0;       // 0-3
-static const uint8_t OUTPUT_FREQUENCY = 0;   // 0-3
+#define IS_RECEIVER   0      /* flash one board with 0, the other with 1 */
+#define PAYLOAD_SIZE  32
 
-// ============================================================================
-// NRF905 SPI HELPERS
-// ============================================================================
-static void nrf905_select(void) {
+/* CHECK THE CRYSTAL on your module and pick the matching value:
+   4MHz 0xC0, 8MHz 0xC8, 12MHz 0xD0, 16MHz 0xD8, 20MHz 0xE0 (CRC16 on) */
+#define CFG_CRC_XOF   0xD8
+
+#define ADDR 0xD4, 0xA1, 0x5C, 0x3B
+static const uint8_t address[4] = { ADDR };
+static const uint8_t config[10] = {
+    0x6C,           /* CH_NO: 433.2 MHz */
+    0x00,           /* HFREQ=0, lowest TX power (-10 dBm) */
+    0x44,           /* 4-byte TX and RX address */
+    PAYLOAD_SIZE,   /* RX payload width */
+    PAYLOAD_SIZE,   /* TX payload width */
+    ADDR,           /* RX address */
+    CFG_CRC_XOF
+};
+
+/* One command with CSN framing. tx or rx may be NULL.
+   If MCC set SERCOM4 to interrupt mode, add
+   while (SERCOM4_SPI_IsBusy()) {} after each WriteRead. */
+static void nrf_cmd(uint8_t cmd, const uint8_t *tx, uint8_t *rx, size_t len)
+{
+    uint8_t in = 0;
     NRF_CSN_Clear();
-}
-
-static void nrf905_deselect(void) {
+    SERCOM4_SPI_WriteRead(&cmd, 1, &in, 1);
+    while (SERCOM4_SPI_IsBusy()) {}      /* wait */
+    for (size_t i = 0; i < len; i++) {
+        uint8_t out = tx ? tx[i] : 0;
+        SERCOM4_SPI_WriteRead(&out, 1, &in, 1);
+        while (SERCOM4_SPI_IsBusy()) {}  /* wait */
+        if (rx) rx[i] = in;
+    }
     NRF_CSN_Set();
 }
 
-static uint8_t nrf905_spi_transfer(uint8_t data) {
-    uint8_t rxData = 0;
-    SERCOM4_SPI_Write(&data, 1);
-    SERCOM4_SPI_Read(&rxData, 1);
-    return rxData;
-}
-
-// ============================================================================
-// NRF905 CORE FUNCTIONS
-// ============================================================================
-static void nrf905_write_config(void) {
-    // CONFIG_0: bits 0-1 = TX_POWER, bits 4-5 = HFREQ_PLL
-    uint8_t config_0 = (OUTPUT_POWER & 0x03) | ((OUTPUT_FREQUENCY & 0x01) << 4);
-    
-    nrf905_spi_transfer(0x20);  // Write config command
-    nrf905_spi_transfer(config_0);
-}
-
-static void nrf905_write_tx_address(const uint8_t *address) {
-    nrf905_spi_transfer(0x22);  // TX addr write command
-    for (uint8_t i = 0; i < 4; i++) {
-        nrf905_spi_transfer(address[i]);
+static void blink_forever(uint32_t ms)
+{
+    while (true) {
+        LED_Toggle();
+        SYSTICK_DelayMs(ms);
     }
-    nrf905_deselect();
 }
 
-static void nrf905_write_tx_payload(uint8_t data) {
-    uint8_t payload[NRF905_PAYLOAD_SIZE] = { 0 };
-    payload[0] = data;
-    
-    nrf905_select();
-    nrf905_spi_transfer(0x20);  // TX payload write command
-    for (uint8_t i = 0; i < NRF905_PAYLOAD_SIZE; i++) {
-        nrf905_spi_transfer(payload[i]);
-    }
-    nrf905_deselect();
-}
+static void nrf_init(void)
+{
+    uint8_t cfg_read[sizeof config];
+    uint8_t addr_read[sizeof address];
 
-static void nrf905_start_transmit(void) {
-    NRF_TX_EN_Set();
-    NRF_TRX_CE_Set();
-    SYSTICK_DelayMs(10);
-    NRF_TRX_CE_Clear();
-    NRF_TX_EN_Clear();
-}
-
-static void nrf905_init(void) {
-    /* 
-    // Configure pins - clanker moment: these should be set as outputs and initialized to default states
-    NRF_CSN_OutputEnable();
-    NRF_TX_EN_OutputEnable();
-    NRF_TRX_CE_OutputEnable();
-    NRF_PWR_UP_OutputEnable();
-    */
-    
-    // Initialize pins
     NRF_CSN_Set();
     NRF_TX_EN_Clear();
     NRF_TRX_CE_Clear();
-    NRF_PWR_UP_Clear();
-    
-    // Power up
     NRF_PWR_UP_Set();
     SYSTICK_DelayMs(10);
-    
-    // Configure TX address
-    nrf905_write_tx_address(NRF_ADDRESS);
-    // Configure power and frequency
-    nrf905_write_config();
+
+    nrf_cmd(0x00, config, NULL, sizeof config);     /* W_CONFIG */
+    nrf_cmd(0x22, address, NULL, sizeof address);   /* W_TX_ADDRESS */
+
+    nrf_cmd(0x10, NULL, cfg_read, sizeof cfg_read);     /* R_CONFIG */
+    nrf_cmd(0x23, NULL, addr_read, sizeof addr_read);   /* R_TX_ADDRESS */
+
+    /* Fast blink = SPI or wiring is broken */
+    if (memcmp(cfg_read, config, sizeof config) != 0 ||
+        memcmp(addr_read, address, sizeof address) != 0) {
+        blink_forever(100);   /* breakpoint here, inspect cfg_read */
+    }
 }
 
-// ============================================================================
-// SEND FUNCTION
-// ============================================================================
-static void send_button_index(uint8_t button_index) {
-    nrf905_write_tx_payload(button_index);
-    nrf905_start_transmit();
+static bool nrf_send(uint8_t value)
+{
+    uint8_t payload[PAYLOAD_SIZE] = { value };
+    bool done = false;
+
+    nrf_cmd(0x20, payload, NULL, sizeof payload);   /* W_TX_PAYLOAD */
+    NRF_TX_EN_Set();
+    NRF_TRX_CE_Set();
+
+    for (int i = 0; i < 50 && !done; i++) {         /* packet takes ~7 ms */
+        SYSTICK_DelayMs(1);
+        done = NRF_DR_Get();
+    }
+
+    NRF_TRX_CE_Clear();
+    NRF_TX_EN_Clear();
+    return done;
 }
 
-
-static uint8_t read_button_pressed(void) {
-    // Check which button is pressed (active low assumed)
-    
+static uint8_t read_button(void)
+{
     if (!BTN_1_Get()) return 1;
     if (!BTN_2_Get()) return 2;
     if (!BTN_3_Get()) return 3;
     if (!BTN_4_Get()) return 4;
-    return 0xFF;  // No button pressed
+    return 0;
 }
 
-// *****************************************************************************
-// Section: Main Entry Point
-// *****************************************************************************
-
-int main(void) {
-    /* Initialize system */
+int main(void)
+{
     SYS_Initialize(NULL);
     SYSTICK_TimerStart();
-    //SERCOM4_SPI_Initialize();
-
-    /* Initialize NRF905 */
-    nrf905_init();
-
-    uint8_t last_button = 0xFF;
-    uint32_t button_hold_time = 0;
-    
-    LED_Set();
-    SYSTICK_DelayMs(500);
     LED_Clear();
-    SYSTICK_DelayMs(500);
+    nrf_init();
+
+    /* One long flash = self-test passed */
     LED_Set();
-    SYSTICK_DelayMs(500);
+    SYSTICK_DelayMs(1000);
     LED_Clear();
-    SYSTICK_DelayMs(100);
-    
+
+#if IS_RECEIVER
+    NRF_TRX_CE_Set();                /* TX_EN low + CE high = receive */
     while (true) {
-        SYS_Tasks();
-        
-        uint8_t current_button = read_button_pressed();
-        
-        if (current_button != 0xFF) {
-            // Button is pressed
-            if (current_button != last_button) {
-                // New button press detected
-                last_button = current_button;
-                button_hold_time = 0;
-                LED_Set();
+        if (NRF_DR_Get()) {          /* address and CRC matched */
+            uint8_t payload[PAYLOAD_SIZE];
+            NRF_TRX_CE_Clear();
+            nrf_cmd(0x24, NULL, payload, sizeof payload);  /* R_RX_PAYLOAD */
+            if (payload[0] >= 1 && payload[0] <= 4) {
+                LED_Toggle();        /* breakpoint here to see the value */
             }
-            
-            // Send button index every 300ms while held
-            button_hold_time++;
-            if (button_hold_time > 30) {  // Approx 300ms (10ms * 30)
-                send_button_index(current_button);
-                button_hold_time = 0;
-            }
-        } else {
-            LED_Clear();
-            last_button = 0xFF;
-            button_hold_time = 0;
+            NRF_TRX_CE_Set();
         }
-        
+    }
+#else
+    uint8_t last = 0;
+    uint32_t ticks = 0;
+    while (true) {
+        uint8_t button = read_button();
+        if (button && (button != last || ++ticks >= 30)) {
+            if (!nrf_send(button)) {
+                blink_forever(500);  /* slow blink = DR never went high */
+            }
+            LED_Toggle();
+            ticks = 0;
+        }
+        if (!button) LED_Clear();
+        last = button;
         SYSTICK_DelayMs(10);
     }
-
-    return (EXIT_FAILURE);
+#endif
+    return EXIT_FAILURE;
 }
-
-/*******************************************************************************
- End of File
-*/
-
