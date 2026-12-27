@@ -1,230 +1,239 @@
-//! Lossless file transfer over the NRF905 serial modems (stop-and-wait).
-use serialport::SerialPort;
-use std::io::{Read, Write};
-use std::path::Path;
-use std::time::{Duration, Instant};
+mod link;
+use link::*;
+use ratatui::{crossterm::event::{self, Event, KeyCode, KeyEventKind}, prelude::*, widgets::*};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::{fs, path::PathBuf, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
-// Frame: magic, type, seq (u16 LE), len, data[25], crc16 (LE) = 32 bytes
-const FRAME: usize = 32;
-const CHUNK: usize = 25;
-const MAGIC: u8 = 0xA5;
-const START: u8 = 1; // size u32, crc32 u32, file name
-const DATA: u8 = 2;
-const ACK_START: u8 = 3;
-const ACK_DATA: u8 = 4; // data[0]: 0 = more, 1 = file OK, 2 = file damaged
-const TIMEOUT: Duration = Duration::from_millis(200);
-const RETRIES: u32 = 50;
+const CFG: u8 = 9; // handled by the local modem, never transmitted
 
-type Res<T> = Result<T, Box<dyn std::error::Error>>;
+enum Cmd { Send(String, Vec<u8>), Radio(u8, u8) }
+enum Msg { Log(String), Progress(usize, usize), Saved }
 
-fn crc16(data: &[u8]) -> u16 {
-    data.iter().fold(0xFFFF, |mut crc, &b| {
-        crc ^= (b as u16) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+#[derive(Clone)]
+struct Settings { dir: String, size: u32, quality: u8, channel: u8, power: u8 }
+impl Settings {
+    fn load() -> Self {
+        let mut s = Settings { dir: "images".into(), size: 320, quality: 60, channel: 108, power: 0 };
+        for l in fs::read_to_string("sstv.conf").unwrap_or_default().lines() {
+            if let Some((k, v)) = l.split_once('=') { s.set(k, v); }
         }
-        crc
-    })
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    !data.iter().fold(!0u32, |mut crc, &b| {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        s
+    }
+    fn set(&mut self, k: &str, v: &str) -> bool {
+        let n: Option<u32> = v.parse().ok();
+        match (k, n) {
+            ("dir", _) if !v.is_empty() => self.dir = v.into(),
+            ("size", Some(n @ 16..=1920)) => self.size = n,
+            ("quality", Some(n @ 0..=100)) => self.quality = n as u8,
+            // 433.1 - 434.7 MHz only
+            ("channel", Some(n @ 107..=123)) => self.channel = n as u8,
+            ("power", Some(n @ 0..=3)) => self.power = n as u8,
+            _ => return false,
         }
-        crc
-    })
-}
-
-struct Frame {
-    kind: u8,
-    seq: u16,
-    data: Vec<u8>,
-}
-
-struct Modem {
-    port: Box<dyn SerialPort>,
-    buf: Vec<u8>,
-}
-
-impl Modem {
-    fn open(path: &str) -> Res<Self> {
-        let port = serialport::new(path, 115_200)
-            .timeout(Duration::from_millis(10))
-            .open()?;
-        port.clear(serialport::ClearBuffer::All)?;
-        Ok(Modem { port, buf: Vec::new() })
+        true
     }
-
-    fn send(&mut self, kind: u8, seq: u16, data: &[u8]) -> Res<()> {
-        let mut f = [0u8; FRAME];
-        f[0] = MAGIC;
-        f[1] = kind;
-        f[2..4].copy_from_slice(&seq.to_le_bytes());
-        f[4] = data.len() as u8;
-        f[5..5 + data.len()].copy_from_slice(data);
-        let crc = crc16(&f[..30]);
-        f[30..].copy_from_slice(&crc.to_le_bytes());
-        self.port.write_all(&f)?;
-        Ok(())
+    fn save(&self) {
+        let _ = fs::write("sstv.conf", format!("dir={}\nsize={}\nquality={}\nchannel={}\npower={}\n",
+            self.dir, self.size, self.quality, self.channel, self.power));
     }
-
-    /// Next valid frame, or None after `wait`. Skips junk byte by byte.
-    fn recv(&mut self, wait: Duration) -> Res<Option<Frame>> {
-        let end = Instant::now() + wait;
-        loop {
-            while self.buf.len() >= FRAME {
-                let f = &self.buf[..FRAME];
-                let len = f[4] as usize;
-                if f[0] == MAGIC && len <= CHUNK && crc16(&f[..30]).to_le_bytes() == f[30..] {
-                    let frame = Frame {
-                        kind: f[1],
-                        seq: u16::from_le_bytes([f[2], f[3]]),
-                        data: f[5..5 + len].to_vec(),
-                    };
-                    self.buf.drain(..FRAME);
-                    return Ok(Some(frame));
-                }
-                self.buf.remove(0);
-            }
-            if Instant::now() >= end {
-                return Ok(None);
-            }
-            let mut tmp = [0u8; 64];
-            match self.port.read(&mut tmp) {
-                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-
-    /// Send until the matching ACK arrives; returns its status byte.
-    fn deliver(&mut self, kind: u8, seq: u16, data: &[u8], ack: u8, resent: &mut u32) -> Res<u8> {
-        for attempt in 0..RETRIES {
-            if attempt > 0 {
-                *resent += 1;
-            }
-            self.send(kind, seq, data)?;
-            let end = Instant::now() + TIMEOUT;
-            while let Some(f) = self.recv(end.saturating_duration_since(Instant::now()))? {
-                if f.kind == ack && f.seq == seq {
-                    return Ok(f.data.first().copied().unwrap_or(0));
-                }
-            }
-        }
-        Err("no answer from the other side (is `receive` running?)".into())
+    fn images(&self) -> Vec<PathBuf> {
+        let mut v: Vec<_> = fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        v.sort();
+        v.reverse(); // newest first (names start with a timestamp)
+        v
     }
 }
 
-fn progress(done: usize, total: usize, since: Instant) {
-    let filled = done * 30 / total;
-    let speed = done as f64 / since.elapsed().as_secs_f64().max(0.001);
-    eprint!(
-        "\r[{}{}] {done}/{total} B  {speed:.0} B/s ",
-        "#".repeat(filled),
-        "-".repeat(30 - filled)
-    );
+/// Resize and re-encode as JPEG; quality 0 sends the original file untouched.
+fn prepare(path: &str, s: &Settings) -> Res<(String, Vec<u8>)> {
+    let p = PathBuf::from(path);
+    let name = p.file_name().ok_or("bad path")?.to_string_lossy().into_owned();
+    if s.quality == 0 { return Ok((name, fs::read(p)?)); }
+    let mut img = image::open(&p)?;
+    if img.width() > s.size || img.height() > s.size { img = img.thumbnail(s.size, s.size); }
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, s.quality).encode_image(&img.to_rgb8())?;
+    let stem = p.file_stem().ok_or("bad path")?.to_string_lossy().into_owned();
+    Ok((format!("{stem}.jpg"), out))
 }
 
-fn send(port: &str, path: &str) -> Res<()> {
-    let file = std::fs::read(path)?;
-    let chunks = file.len().div_ceil(CHUNK);
-    if chunks == 0 || chunks > u16::MAX as usize {
-        return Err("file must be between 1 byte and 1.6 MB".into());
+fn transmit(m: &mut Modem, name: &str, file: &[u8], tx: &Sender<Msg>) -> Res<()> {
+    if file.is_empty() || file.len() > CHUNK * 65535 { return Err("file empty or too big".into()); }
+    let n = name.as_bytes();
+    let mut head = (file.len() as u32).to_le_bytes().to_vec();
+    head.extend(crc32(file).to_le_bytes());
+    head.extend(&n[n.len().saturating_sub(CHUNK - 8)..]);
+    let (mut resent, mut status, start) = (0, 0, Instant::now());
+    m.deliver(START, 0, &head, ACK_START, &mut resent)?;
+    for (i, c) in file.chunks(CHUNK).enumerate() {
+        status = m.deliver(DATA, i as u16, c, ACK_DATA, &mut resent)?;
+        tx.send(Msg::Progress(i * CHUNK + c.len(), file.len()))?;
     }
-    let name = Path::new(path).file_name().ok_or("bad file name")?;
-    let name = name.to_string_lossy().into_owned().into_bytes();
-    let mut head = Vec::new();
-    head.extend_from_slice(&(file.len() as u32).to_le_bytes());
-    head.extend_from_slice(&crc32(&file).to_le_bytes());
-    head.extend_from_slice(&name[name.len().saturating_sub(CHUNK - 8)..]); // keep the extension
-
-    let mut modem = Modem::open(port)?;
-    let mut resent = 0;
-    modem.deliver(START, 0, &head, ACK_START, &mut resent)?;
-
-    let start = Instant::now();
-    let mut status = 0;
-    for (i, chunk) in file.chunks(CHUNK).enumerate() {
-        status = modem.deliver(DATA, i as u16, chunk, ACK_DATA, &mut resent)?;
-        progress((i * CHUNK + chunk.len()).min(file.len()), file.len(), start);
-    }
-    eprintln!();
-    if status != 1 {
-        return Err("receiver reports a damaged file".into());
-    }
-    println!("OK: verified by receiver, {resent} packets resent");
+    if status != 1 { return Err("receiver got a damaged file".into()); }
+    tx.send(Msg::Log(format!("Sent {name}: {:.0} s, {resent} resends", start.elapsed().as_secs_f32())))?;
     Ok(())
 }
 
-fn receive(port: &str) -> Res<()> {
-    let mut modem = Modem::open(port)?;
-    eprintln!("Waiting for a file...");
+#[derive(Default)]
+struct Rx { head: Vec<u8>, file: Vec<u8>, next: u16, status: u8 }
 
-    let head = loop {
-        match modem.recv(Duration::from_secs(1))? {
-            Some(f) if f.kind == START && f.data.len() > 8 => break f.data,
-            _ => {}
-        }
-    };
-    let size = u32::from_le_bytes(head[0..4].try_into()?) as usize;
-    let want = u32::from_le_bytes(head[4..8].try_into()?);
-    let name: String = String::from_utf8_lossy(&head[8..])
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' })
-        .collect();
-    let out = format!("received_{name}");
-    modem.send(ACK_START, 0, &[])?;
+fn worker(mut m: Modem, cmds: Receiver<Cmd>, tx: Sender<Msg>) -> Res<()> {
+    let mut rx = Rx::default();
 
-    let mut file = Vec::with_capacity(size.min(2_000_000));
-    let mut next: u16 = 0;
-    let mut status = 0u8;
-    let start = Instant::now();
+    let mut heard = Instant::now();
     loop {
-        // After the last chunk, linger in case our final ACK got lost.
-        let wait = Duration::from_secs(if status == 0 { 30 } else { 3 });
-        let Some(f) = modem.recv(wait)? else {
-            if status != 0 {
-                break;
+        match cmds.try_recv() {
+            Ok(Cmd::Radio(ch, pw)) => {
+                m.send(CFG, 0, &[ch, pw])?;
+                let ok = matches!(m.recv(Duration::from_millis(500))?, Some(f) if f.kind == CFG);
+                tx.send(Msg::Log(if ok { format!("Radio: channel {ch}, power {pw}") }
+                    else { "Modem did not confirm radio settings (patch firmware)".into() }))?;
             }
-            return Err("sender went silent".into());
-        };
+            Ok(Cmd::Send(name, file)) => if let Err(e) = transmit(&mut m, &name, &file, &tx) {
+                tx.send(Msg::Log(format!("Send failed: {e}")))?;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
+            Err(_) => {}
+        }
+        if !rx.head.is_empty() && rx.status == 0 && heard.elapsed() > Duration::from_secs(15) {
+            rx = Rx::default();
+            tx.send(Msg::Log("Incoming transfer timed out".into()))?;
+        }
+        let Some(f) = m.recv(Duration::from_millis(50))? else { continue };
+        heard = Instant::now();
         match f.kind {
-            START if next == 0 => modem.send(ACK_START, 0, &[])?,
-            DATA if f.seq == next && status == 0 => {
-                file.extend_from_slice(&f.data);
-                next = next.wrapping_add(1);
-                if file.len() >= size {
-                    status = if file.len() == size && crc32(&file) == want { 1 } else { 2 };
+            START if f.data.len() > 8 => {
+                if rx.head != f.data || rx.next == 0 {
+                    rx = Rx { head: f.data, ..Default::default() };
+                    tx.send(Msg::Log("Incoming image...".into()))?;
                 }
-                modem.send(ACK_DATA, f.seq, &[status])?;
-                progress(file.len().min(size), size.max(1), start);
+                m.send(ACK_START, 0, &[])?;
             }
-            DATA if f.seq < next => modem.send(ACK_DATA, f.seq, &[status])?,
+            DATA if !rx.head.is_empty() && f.seq == rx.next && rx.status == 0 => {
+                rx.file.extend(&f.data);
+                rx.next = rx.next.wrapping_add(1);
+                let size = u32::from_le_bytes(rx.head[0..4].try_into()?) as usize;
+                if rx.file.len() >= size {
+                    let ok = rx.file.len() == size && crc32(&rx.file).to_le_bytes() == rx.head[4..8];
+                    rx.status = 2;
+                    if ok {
+                        let name: String = String::from_utf8_lossy(&rx.head[8..]).chars()
+                            .map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' }).collect();
+                        let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+                        let dir = Settings::load().dir; // setting changes apply at once
+                        let out = PathBuf::from(&dir).join(format!("{time}_{name}"));
+                        match fs::create_dir_all(&dir).and_then(|_| fs::write(&out, &rx.file)) {
+                            Ok(()) => { rx.status = 1; tx.send(Msg::Saved)?; }
+                            Err(e) => tx.send(Msg::Log(format!("Save failed: {e}")))?,
+                        }
+                    }
+                }
+                tx.send(Msg::Progress(rx.file.len().min(size), size))?;
+                m.send(ACK_DATA, f.seq, &[rx.status])?;
+            }
+            DATA if !rx.head.is_empty() && f.seq < rx.next => m.send(ACK_DATA, f.seq, &[rx.status])?,
             _ => {}
         }
     }
-    eprintln!();
-    if status != 1 {
-        return Err("checksum mismatch, file not saved".into());
-    }
-    std::fs::write(&out, &file)?;
-    println!("OK: saved {out} ({size} bytes)");
-    Ok(())
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = match args[..] {
-        ["send", port, file] => send(port, file),
-        ["receive", port] => receive(port),
-        _ => Err("usage: sstv send <port> <file> | sstv receive <port>".into()),
-    };
-    if let Err(e) = result {
-        eprintln!("\nerror: {e}");
-        std::process::exit(1);
+/// Draw with half blocks: two pixels per cell, works in any true-colour terminal.
+fn preview(img: &image::DynamicImage, area: Rect, buf: &mut Buffer) {
+    let small = img.thumbnail(area.width as u32, area.height as u32 * 2).to_rgb8();
+    for y in 0..small.height().div_ceil(2) {
+        for x in 0..small.width() {
+            let c = |dy: u32| { let p = small.get_pixel(x, (y * 2 + dy).min(small.height() - 1)); Color::Rgb(p[0], p[1], p[2]) };
+            buf[(area.x + x as u16, area.y + y as u16)].set_char('▀').set_fg(c(0)).set_bg(c(1));
+        }
     }
+}
+
+fn main() -> Res<()> {
+    let port = std::env::args().nth(1).ok_or("usage: sstv <port>")?;
+    let modem = Modem::open(&port)?;
+    let mut set = Settings::load();
+    set.save();
+    let (cmd_tx, cmd_rx) = channel();
+    let (msg_tx, msg_rx) = channel();
+    std::thread::spawn(move || {
+        if let Err(e) = worker(modem, cmd_rx, msg_tx.clone()) {
+            let _ = msg_tx.send(Msg::Log(format!("Modem error: {e}")));
+        }
+    });
+    cmd_tx.send(Cmd::Radio(set.channel, set.power))?;
+
+    let mut term = ratatui::init();
+    let (mut input, mut log, mut progress) = (String::new(), Vec::<String>::new(), (0, 1));
+    let mut list = ListState::default().with_selected(Some(0));
+    let mut files = set.images();
+    let mut shown: Option<(PathBuf, image::DynamicImage)> = None;
+    loop {
+        for msg in msg_rx.try_iter() {
+            match msg {
+                Msg::Log(s) => log.push(s),
+                Msg::Progress(a, b) => progress = (a, b),
+                Msg::Saved => { files = set.images(); list.select(Some(0)); log.push("Image received".into()); }
+            }
+        }
+        let current = list.selected().and_then(|i| files.get(i));
+        if current != shown.as_ref().map(|s| &s.0) {
+            shown = current.and_then(|p| Some((p.clone(), image::open(p).ok()?)));
+        }
+        term.draw(|f| {
+            let [top, bar, logs, line] = Layout::vertical([Constraint::Min(8), Constraint::Length(1),
+                Constraint::Length(6), Constraint::Length(3)]).areas(f.area());
+            let [bank, view] = Layout::horizontal([Constraint::Length(30), Constraint::Min(10)]).areas(top);
+            let names = files.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            f.render_stateful_widget(List::new(names).highlight_symbol("> ").block(Block::bordered().title("Image bank")), bank, &mut list);
+            let block = Block::bordered().title(format!("size {}  quality {}  ch {} ({:.1} MHz)  power {}  dir {}",
+                set.size, set.quality, set.channel, 422.4 + set.channel as f32 / 10.0, set.power, set.dir));
+            let inner = block.inner(view);
+            f.render_widget(block, view);
+            if let Some((_, img)) = &shown { preview(img, inner, f.buffer_mut()); }
+            f.render_widget(Gauge::default().ratio(progress.0 as f64 / progress.1.max(1) as f64)
+                .label(format!("{}/{} B", progress.0, progress.1)), bar);
+            let tail: Vec<Line> = log.iter().skip(log.len().saturating_sub(4)).map(|s: &String| s.as_str().into()).collect();
+            f.render_widget(Paragraph::new(tail).block(Block::bordered().title("Log")), logs);
+            f.render_widget(Paragraph::new(input.as_str()).block(Block::bordered()
+                .title("send <path> | resend | size N | quality 0-100 | channel 107-123 | power 0-3 | dir <path> | quit")), line);
+        })?;
+        if !event::poll(Duration::from_millis(100))? { continue; }
+        match event::read()? {
+            Event::Paste(s) => input.push_str(&s),
+            Event::Key(k) if k.kind == KeyEventKind::Press => match k.code {
+                KeyCode::Esc => break,
+                KeyCode::Up => list.select_previous(),
+                KeyCode::Down => list.select_next(),
+                KeyCode::Backspace => { input.pop(); }
+                KeyCode::Char(c) => input.push(c),
+                KeyCode::Enter => {
+                    let text = std::mem::take(&mut input);
+                    let (word, arg) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
+                    let path = match word {
+                        "quit" => break,
+                        "send" => Some(arg.trim_matches(['\'', '"']).to_string()),
+                        "resend" => shown.as_ref().map(|s| s.0.display().to_string()),
+                        _ => {
+                            if set.set(word, arg) {
+                                set.save();
+                                files = set.images();
+                                if word == "channel" || word == "power" { cmd_tx.send(Cmd::Radio(set.channel, set.power))?; }
+                            } else { log.push(format!("Unknown command or value: {text}")); }
+                            None
+                        }
+                    };
+                    if let Some(p) = path {
+                        match prepare(&p, &set) {
+                            Ok((n, data)) => { log.push(format!("Queued {n}, {} B", data.len())); cmd_tx.send(Cmd::Send(n, data))?; }
+                            Err(e) => log.push(format!("Cannot open {p}: {e}")),
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    ratatui::restore();
+    Ok(())
 }

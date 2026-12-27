@@ -14,7 +14,7 @@
 
 #define ADDR 0xD4, 0xA1, 0x5C, 0x3B
 static const uint8_t address[4] = { ADDR };
-static const uint8_t config[10] = {
+static uint8_t config[10] = {
     0x6C, 0x00, 0x44, BLOCK, BLOCK, ADDR, CFG_CRC_XOF
 };
 
@@ -74,6 +74,15 @@ static void nrf_send(const uint8_t *block)
     nrf_listen();
 }
 
+static void nrf_config(const uint8_t *b)
+{
+    config[0] = b[5];                  /* channel */
+    config[1] = (b[6] & 3) << 2;       /* TX power */
+    NRF_TRX_CE_Clear();
+    nrf_cmd(0x00, config, NULL, sizeof config);
+    nrf_listen();
+}
+
 int main(void)
 {
     static uint8_t uart_in[BLOCK];
@@ -119,7 +128,14 @@ int main(void)
             SERCOM1_USART_Read(uart_in, BLOCK);   /* listen again first */
             last_count = 0;
             idle = 0;
-            nrf_send(block);
+            if (block[0] == 0xA5 && block[1] == 9) {   /* local command */
+                nrf_config(block);
+                while (SERCOM1_USART_WriteIsBusy()) {}
+                memcpy(uart_out, block, BLOCK);
+                SERCOM1_USART_Write(uart_out, BLOCK);
+            } else {
+                nrf_send(block);
+            }
         }
 
         SYSTICK_DelayMs(1);
