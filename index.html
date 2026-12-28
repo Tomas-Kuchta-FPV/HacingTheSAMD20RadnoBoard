@@ -4,58 +4,148 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NRF905 SSTV</title>
 <style>
-:root { color-scheme: light dark; --bg:#dfe5e2; --ink:#14231f; --panel:#f6f8f6; --screen:#10201c; --ham:#b3261e; }
-@media (prefers-color-scheme: dark) { :root { --bg:#14231f; --ink:#e6efe9; --panel:#1d322c; --screen:#08100e; --ham:#ff897d; } }
-body { margin:0 auto; max-width:44rem; padding:1rem; background:var(--bg); color:var(--ink); font:1rem/1.5 "Atkinson Hyperlegible", system-ui, sans-serif; }
-h1 { font-stretch:condensed; margin:0; }
-fieldset { border:0; background:var(--panel); margin:.75rem 0; padding:.75rem; display:flex; flex-wrap:wrap; gap:.75rem; align-items:center; }
-button, input, select { font:inherit; }
-#screen { background:var(--screen); color:#9fd8c4; aspect-ratio:4/3; display:grid; place-items:center; }
-#screen img { max-width:100%; max-height:100%; object-fit:contain; }
-progress { width:100%; }
-body.ham { border-top:.5rem solid var(--ham); }
-#log { font-size:.875rem; white-space:pre-wrap; }
-canvas { width:100%; height:100%; object-fit:contain; }
-#bank a { display:inline-block; margin:.25rem; text-align:center; font-size:.75rem; }
-#bank img { display:block; width:8rem; }
+:root { --sea:#0a6aa1; --deep:#05314d; --banana:#ffd93b; --bg:#e6f3f9; --card:#fff; --ink:#05314d; --line:#bfdcea; }
+@media (prefers-color-scheme: dark) { :root { color-scheme:dark; --bg:#031a2a; --card:#0a2e48; --ink:#e8f5fc; --line:#1c4e70; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:1rem/1.5 "Atkinson Hyperlegible","Segoe UI",system-ui,sans-serif; }
+#status { flex:1 100%; display:flex; flex-wrap:wrap; gap:1rem; align-items:center; }
+#limits { max-width:min(92vw,34rem); border:.3rem solid var(--banana); border-radius:1rem; background:var(--card); color:var(--ink); }
+#status input,#status select { color:var(--ink); }
+#status label[hidden] { display:none; }
+#call { text-transform:uppercase; }
+#msg { font-weight:700; }
+#settings { width:min(95vw,30rem); }
+#settings > * { margin:.6rem 0; }
+#airbar { flex:1 100%; padding:0; display:flex; gap:.75rem; align-items:center; font-size:.85rem; }
+#air { flex:1; height:.6rem; appearance:none; border:0; border-radius:1rem; overflow:hidden; background:#ffffff2e; }
+#air::-webkit-progress-bar { background:#ffffff2e; }
+#air::-webkit-progress-value { background:var(--banana); }
+#air::-moz-progress-bar { background:var(--banana); }
+#air.hot::-webkit-progress-value { background:#ff6b5e; }
+#air.hot::-moz-progress-bar { background:#ff6b5e; }
+header { background:var(--sea) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='24'%3E%3Cpath d='M0 14Q30 0 60 14T120 14V24H0Z' fill='%2305314d' opacity='.35'/%3E%3C/svg%3E") repeat-x bottom; color:#fff; padding:1.25rem 1rem 2rem; display:flex; flex-wrap:wrap; gap:1rem; justify-content:space-between; align-items:center; }
+h1 { margin:0; font-size:2rem; color:var(--banana); line-height:1.1; }
+header small { display:block; }
+body.ham header { background-color:#7a2233; }
+main { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(22rem,100%),1fr)); gap:1.25rem; max-width:72rem; margin:auto; padding:1.25rem 1rem; align-items:start; }
+section { background:var(--card); border:1px solid var(--line); border-radius:1rem; padding:1.25rem; display:grid; gap:.8rem; min-width:0; }
+h2 { font-size:1.2rem; margin:0; }
+button { font:inherit; font-weight:700; border:0; border-radius:2rem; padding:.5rem 1.3rem; background:var(--banana); color:#05314d; cursor:pointer; }
+button:hover:enabled { filter:brightness(1.08); }
+button:disabled { opacity:.4; cursor:default; }
+input,select { font:inherit; max-width:100%; padding:.25rem .5rem; border:1px solid var(--line); border-radius:.5rem; background:var(--card); color:inherit; }
+input[type=checkbox] { width:1.1rem; height:1.1rem; accent-color:var(--sea); }
+:focus-visible,#drop:focus-within { outline:3px solid var(--banana); outline-offset:2px; }
+label { display:flex; gap:.6rem; align-items:center; flex-wrap:wrap; }
+canvas { width:100%; background:var(--deep); border:.5rem solid var(--deep); border-radius:.75rem; }
+#drop { border:2px dashed var(--sea); border-radius:.75rem; padding:1.5rem; justify-content:center; text-align:center; cursor:pointer; }
+#drop.over { background:var(--banana); color:#05314d; }
+#file { position:absolute; opacity:0; width:1px; }
+#preview { max-width:100%; max-height:12rem; border-radius:.5rem; }
+progress#bar { width:100%; accent-color:var(--banana); }
+#send { font-size:1.1rem; padding:.65rem 2rem; }
+h3 { font-size:1rem; margin:1.25rem 0 .5rem; border-bottom:2px solid var(--banana); }
+#settings label { margin:.6rem 0; }
+#bank { display:grid; grid-template-columns:repeat(auto-fill,minmax(9rem,1fr)); gap:.75rem; }
+#bank:empty::after { content:"No pictures yet. Received ones land here."; opacity:.7; grid-column:1/-1; }
+#bank figure { margin:0; font-size:.8rem; display:grid; gap:.3rem; }
+#bank img { width:100%; aspect-ratio:4/3; object-fit:cover; border-radius:.5rem; cursor:zoom-in; }
+#bank button { padding:.1rem .6rem; }
+a { color:inherit; }
+dialog { border:.4rem solid var(--banana); border-radius:1rem; padding:.75rem; background:var(--deep); color:#fff; width:min(95vw,70rem); }
+dialog::backdrop { background:#021522dd; }
+#bigimg { width:100%; max-height:80vh; object-fit:contain; }
+#log,#stats { font-size:.85rem; white-space:pre-wrap; max-height:8rem; overflow:auto; }
+footer { white-space:pre-line; text-align:center; font-size:.8rem; opacity:.7; padding:1rem; }
+#connect.off { background:#c62828; color:#fff; }
+progress#bar.bad { accent-color:#e53935; }
 </style>
-<h1>NRF905 SSTV</h1>
-<fieldset>
-  <button id="connect">Connect modem</button>
-  <label>Power <select id="power"><option value="0">-10 dBm</option><option value="1">-2 dBm</option><option value="2">+6 dBm</option><option value="3">+10 dBm</option></select></label>
-  <label><input type="checkbox" id="ham"> HAM mode</label>
-  <span id="hamopts" hidden>
-    <input id="call" placeholder="Your callsign" size="10">
-    <select id="freq"><option value="113">433.7 MHz digital</option><option value="157">438.1 MHz digital</option><option value="81">430.5 MHz digital</option></select>
-  </span>
-</fieldset>
-<div id="screen"><canvas id="view" width="320" height="240" aria-label="Incoming picture"></canvas></div>
-<progress id="bar" value="0" max="1"></progress>
-<fieldset>
-  <input type="file" id="file" accept="image/*">
-  <label>Size <select id="size"><option value="160">160 px (fast)</option><option value="320" selected>320 px</option></select></label>
+<header><div><h1>NRF905 SSTV</h1><small>Pictures over the radio, <span id="ver"></span></small></div><div class="btns"><button id="connect">Connect modem</button> <button id="gear">Settings</button></div>
+<div id="status"><label>Callsign <input id="call" placeholder="OK1ABC" size="8" autocomplete="off"></label>
+<label>TX <select id="power"><option value="0">-10 dBm</option><option value="1">-2 dBm</option><option value="2">+6 dBm</option><option value="3">+10 dBm</option></select></label>
+<label><input type="checkbox" id="ham"> HAM mode</label>
+<label id="hamopts" hidden><select aria-label="HAM frequency" id="freq"><option value="81">430.5 MHz (ham)</option><option value="113">433.7 MHz (ham)</option><option value="116" selected>434.0 MHz (ham)</option><option value="157">438.1 MHz (ham)</option></select></label>
+<label id="ismopts"><select id="ismch" aria-label="Licence-free frequency"></select></label>
+<span id="sfreq"></span>
+<button popovertarget="limits">Limits</button></div>
+<div id="airbar"><span>Airtime</span><progress id="air" max="10" value="0" aria-label="Duty cycle in the last hour, percent"></progress><span id="airtext"></span></div></header>
+<main>
+<section>
+  <h2>Receiving</h2>
+  <canvas id="view" width="320" height="240" aria-label="Incoming picture"></canvas>
+  <progress id="bar" value="0" max="1"></progress>
+  <div id="clock">Idle</div>
+  <h2>Gallery</h2>
+  <div id="bank"></div>
+</section>
+<section>
+  <h2>Send a picture</h2>
+  <label id="drop"><span>Drop a picture here, or click to choose one</span><input type="file" id="file" accept="image/*"><img id="preview" alt="" hidden></label>
+  <label>Size <select id="size"><option value="160">160 px</option><option value="320" selected>320 px</option><option value="640">640 px</option></select></label>
+  <label>Quality <select id="quality"><option value="11">Normal</option><option value="12">Sharp (twice as long)</option></select></label>
   <label>Passes <select id="passes"><option>1</option><option selected>2</option><option>3</option></select></label>
-  <button id="send" disabled>Send</button>
-  <button id="stop" hidden>Stop</button>
-  <label><input type="checkbox" id="beacon"> Beacon every <input id="every" type="number" min="1" value="5" size="3"> min</label>
-</fieldset>
-<div id="warn" role="alert"></div>
-<div id="bank"></div>
-<div id="log" role="log"></div>
+  <div id="est"></div>
+  <div id="msg" role="status"></div>
+  <label><button id="send" disabled>Send picture</button><button id="stop" hidden>Stop</button></label>
+  <label><input type="checkbox" id="beacon"> Beacon every <input id="every" type="number" min="1" value="5" style="width:4rem"> min</label>
+</section>
+</main>
+<div id="limits" popover>
+  <h3>Licence-free (Czech VO-R/10, 433.05-434.79 MHz)</h3>
+  <p>Up to 10 mW e.r.p. at 10% duty cycle or less, or 1 mW e.r.p. with no duty limit. -10 and -2 dBm are under 1 mW; antenna gain counts.</p>
+  <h3>HAM</h3>
+  <p>Licence holders only, with callsign. 434.0 MHz is the IARU Region 1 centre for digital experiments. Segments around it have narrow bandwidth limits, so check your national rules.</p>
+  <h3>Signal</h3>
+  <p>nRF905: GFSK, about 50 kHz deviation, 50 kbit/s Manchester coded, 32-byte packets with 4-byte address and CRC-16. Occupied width is roughly 100-200 kHz. Channels step by 100 kHz.</p>
+  <h3>Disclaimer</h3>
+  <p>Experimental software with no warranty. You are responsible for what you transmit. The limits shown are a summary, not legal advice.</p>
+</div>
+<footer id="foot"></footer>
+<dialog id="settings" aria-label="Settings">
+  <h2>Settings</h2>
+  <h3>Advanced</h3>
+    <label>Serial baud rate <select id="baud"><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option selected>115200</option><option>230400</option></select></label>
+    <small>Must match the modem firmware (115200 by default).</small>
+    <label>Gap between packets, ms <input id="gap" type="number" min="15" max="500" value="15"></label>
+    <label><input type="checkbox" id="smooth" checked> Smooth block edges</label>
+    <label><input type="checkbox" id="guess" checked> Guess missing blocks</label>
+  
+  <h3>Debug</h3>
+    <label><input type="checkbox" id="loop"> Loopback (test without radio)</label>
+    <label>Drop received packets, % <input id="loss" type="number" min="0" max="90" value="0"></label>
+    <label><input type="checkbox" id="override"> Allow out-of-range channel</label>
+    <div id="owarn" role="alert" hidden>Out-of-range mode is on. Transmitting outside your permitted frequencies is illegal and can disturb other services. Use a dummy load or check your licence.</div>
+    <label>Channel 0-255 <input id="rawch" type="number" min="0" max="255" value="108"></label>
+    <div id="stats"></div>
+    <div id="log" role="log"></div>
+  
+  <form method="dialog"><button>Done</button></form>
+</dialog>
+<dialog id="big" aria-label="Enlarged picture">
+  <img id="bigimg" alt="Received picture">
+  <form method="dialog"><span id="bigtext"></span> <button>Close</button></form>
+</dialog>
 <script>
+const VERSION = '0.6.7';
+let lastData = Date.now();      // last time the modem delivered anything
 const FRAME = 32, CHUNK = 25, CFG = 9, ID = 10, PIC = 11;
 const AIR = 0.0063;          // seconds on air per packet
 const $ = id => document.getElementById(id);
-const log = t => { $('log').textContent = t + '\n' + $('log').textContent; };
+const log = t => { $('msg').textContent = t; $('log').textContent = t + '\n' + $('log').textContent; };
 const enc = new TextEncoder(), sleep = ms => new Promise(r => setTimeout(r, ms));
-let writer, confirmed, busy = false, stop = false, rx = null, buf = [], rxTimer, heard = '', sent = [], lastBeacon = 0;
+let writer, confirmed, busy = false, stop = false, rx = null, buf = [], rxTimer, heard = '', used = {}, radio = { ch: 108, pw: 0, hf: 0 }, txStart = 0, txBytes = 0, lastBeacon = 0;
 
 // ---- Codec: each 8x8 block is 11 bytes and decodes on its own ----
 const COS = [...Array(8)].map((_, u) => [...Array(8)].map((_, x) => Math.sqrt((u ? 2 : 1) / 8) * Math.cos((2 * x + 1) * u * Math.PI / 16)));
-const ZIG = [1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19];
+const ZIG = [...Array(64).keys()].sort((a, b) => {
+  const d = k => (k >> 3) + (k & 7), along = k => d(k) % 2 ? k >> 3 : k & 7;
+  return d(a) - d(b) || along(a) - along(b);
+});
+const SHARP = 12, AC = { [PIC]: 17, [SHARP]: 39 }, LEN = { [PIC]: 11, [SHARP]: 22 };
+const stats = { sent: 0, good: 0, junk: 0, dropped: 0 };
 const clamp = (v, max) => Math.max(0, Math.min(max, Math.round(v)));
 const step = i => i < 5 ? 6 : 4;
-function encodeBlock(rgba, width, bx, by) {
+function encodeBlock(rgba, width, bx, by, type) {
   const Y = []; let cb = 0, cr = 0;
   for (let i = 0; i < 64; i++) {
     const o = 4 * ((by * 8 + (i >> 3)) * width + bx * 8 + (i & 7));
@@ -63,12 +153,12 @@ function encodeBlock(rgba, width, bx, by) {
     const y = 0.299 * r + 0.587 * g + 0.114 * b;
     Y.push(y); cb += (b - y) * 0.564; cr += (r - y) * 0.713;
   }
-  const out = new Uint8Array(11); let pos = 0;
+  const out = new Uint8Array(LEN[type]); let pos = 0;
   const put = (v, n) => { while (n--) { out[pos >> 3] |= (v >> n & 1) << (7 - pos % 8); pos++; } };
   put(clamp(Y.reduce((a, b) => a + b) / 128, 127), 7);
   put(clamp((cb / 64 + 128) / 4, 63), 6);
   put(clamp((cr / 64 + 128) / 4, 63), 6);
-  ZIG.forEach((z, i) => {
+  ZIG.slice(1, 1 + AC[type]).forEach((z, i) => {
     let c = 0;
     for (let k = 0; k < 64; k++) c += Y[k] * COS[z >> 3][k >> 3] * COS[z & 7][k & 7];
     const q = Math.min(7, Math.round(Math.sqrt(Math.abs(c) / step(i))));
@@ -80,7 +170,7 @@ function decodeBlock(d) {
   let pos = 0;
   const get = n => { let v = 0; while (n--) { v = v << 1 | (d[pos >> 3] >> (7 - pos % 8) & 1); pos++; } return v; };
   const y = get(7) * 2, cb = get(6) * 4 - 128, cr = get(6) * 4 - 128;
-  const ac = ZIG.map((z, i) => { const q = get(4) - 7; return [z, Math.sign(q) * q * q * step(i)]; });
+  const ac = ZIG.slice(1, d.length > 11 ? 40 : 18).map((z, i) => { const q = get(4) - 7; return [z, Math.sign(q) * q * q * step(i)]; });
   const Y = [...Array(64)].map((_, k) => ac.reduce((s, [z, c]) => s + c * COS[z >> 3][k >> 3] * COS[z & 7][k & 7], y));
   return { Y, mean: [y, cb, cr] };
 }
@@ -95,9 +185,20 @@ function order(n) {
 
 // ---- Receive ----
 function paint(bx, by, pixel) {
-  const img = new ImageData(8, 8);
-  for (let k = 0; k < 64; k++) img.data.set(pixel(k), k * 4);
-  $('view').getContext('2d').putImageData(img, bx * 8, by * 8);
+  for (let k = 0; k < 64; k++) rx.pix.set(pixel(k), 4 * ((by * 8 + (k >> 3)) * rx.w * 8 + bx * 8 + (k & 7)));
+}
+function render() {
+  if ($('guess').checked) conceal();
+  const W = rx.w * 8, H = rx.h * 8, out = rx.pix.slice();
+  if ($('smooth').checked) {
+    const soften = (a, b) => { for (let c = 0; c < 3; c++) { const d = out[b + c] - out[a + c]; if (Math.abs(d) < 28) { out[a + c] += d / 4; out[b + c] -= d / 4; } } };
+    for (let y = 0; y < H; y++) for (let x = 8; x < W; x += 8) soften(4 * (y * W + x - 1), 4 * (y * W + x));
+    for (let y = 8; y < H; y += 8) for (let x = 0; x < W; x++) soften(4 * ((y - 1) * W + x), 4 * (y * W + x));
+  }
+  const img = new ImageData(W, H);
+  img.data.set(out);
+  $('view').getContext('2d').putImageData(img, 0, 0);
+  rx.painted = Date.now();
 }
 function conceal() {        // guess missing blocks from their neighbours
   const { w, h, got } = rx, known = got.map(b => b && b.mean);
@@ -119,49 +220,81 @@ function finish() {
   clearTimeout(rxTimer);
   if (!rx || rx.done) return;
   rx.done = true;
-  conceal();
-  const pct = Math.round(100 * rx.count / rx.got.length);
-  const a = document.createElement('a'), img = new Image();
-  a.href = img.src = $('view').toDataURL('image/png');
-  a.download = `${heard || 'sstv'}_${Date.now()}.png`;
-  img.alt = 'Received picture';
-  a.append(img, `${heard} ${pct}% - save`);
-  $('bank').prepend(a);
+  render();
+  $('clock').textContent = `Received in ${clock(rx.last - rx.start)}, ${rate(rx.bytes, rx.last - rx.start)}, ${lost()}% lost`;
+  const label = `${heard} ${Math.round(100 * rx.count / rx.got.length)}%`.trim();
+  $('view').toBlob(blob => keep({ time: Date.now(), label, blob }));
 }
+// ---- Gallery, kept in the browser's IndexedDB ----
+let db;
+function show(item) {
+  const fig = document.createElement('figure'), img = new Image(), a = document.createElement('a'), del = document.createElement('button');
+  img.src = a.href = URL.createObjectURL(item.blob);
+  img.alt = 'Received picture ' + item.label;
+  img.tabIndex = 0;
+  img.onclick = () => { $('bigimg').src = img.src; $('bigtext').textContent = `${item.label}, ${new Date(item.time).toLocaleString()}`; $('big').showModal(); };
+  img.onkeydown = e => { if (e.key === 'Enter') img.onclick(); };
+  a.download = `sstv_${item.time}.png`; a.textContent = 'Save ';
+  del.textContent = 'Delete';
+  del.onclick = () => { if (db) db.transaction('p', 'readwrite').objectStore('p').delete(item.time); fig.remove(); };
+  fig.append(img, item.label + ' ', a, del);
+  $('bank').prepend(fig);
+}
+function keep(item) {
+  if (db) db.transaction('p', 'readwrite').objectStore('p').put(item);
+  show(item);
+}
+try {
+  const open = indexedDB.open('sstv', 1);
+  open.onupgradeneeded = () => open.result.createObjectStore('p', { keyPath: 'time' });
+  open.onsuccess = () => { db = open.result; db.transaction('p').objectStore('p').getAll().onsuccess = e => e.target.result.forEach(show); };
+} catch { log('Gallery will not be saved in this browser'); }
 async function handle(f) {
   if (f.kind === CFG && confirmed) return confirmed();
   if (f.kind === ID) { heard = new TextDecoder().decode(new Uint8Array(f.data)).replace('DE ', ''); return log('Station: ' + heard); }
-  if (f.kind !== PIC || busy || f.data.length !== 25) return;
+  if (!AC[f.kind] || (busy && !$('loop').checked) || f.data.length !== 25) return;
+  if (Math.random() * 100 < +$('loss').value) { stats.dropped++; return; }
+  stats.good++;
+  const per = f.kind === SHARP ? 1 : 2, size = LEN[f.kind];
   const [id, w, h] = f.data;
-  if (!w || !h || w > 40 || h > 40) return;
-  const key = [id, w, h].join();
+  if (!w || !h || w > 80 || h > 80) return;
+  const key = [id, w, h, f.kind].join();
   if (!rx || rx.key !== key) {
     finish();
-    rx = { key, w, h, got: Array(w * h).fill(null), count: 0, at: order(w * h), painted: 0 };
+    rx = { start: Date.now(), bytes: 0, seen: 0, expected: 0, seq: -1, key, w, h, got: Array(w * h).fill(null), pix: new Uint8ClampedArray(w * h * 256), count: 0, at: order(w * h), painted: 0 };
     $('view').width = w * 8; $('view').height = h * 8;
   }
   rx.done = false;
-  for (let n = 0; n < 2; n++) {
-    const j = f.seq * 2 + n;
+  // Lost packets show up as gaps in the sequence numbers, which wrap on each pass.
+  const total = Math.ceil(w * h / per);
+  rx.expected += rx.seq < 0 ? f.seq + 1 : (f.seq - rx.seq + total) % total || total;
+  rx.seq = f.seq; rx.seen++;
+  $('bar').classList.toggle('bad', lost() > 20);
+  rx.bytes += 22; rx.last = Date.now();   // picture data per packet
+  for (let n = 0; n < per; n++) {
+    const j = f.seq * per + n;
     if (j >= w * h) break;
     const i = rx.at(j);
     if (rx.got[i]) continue;
-    const b = rx.got[i] = decodeBlock(f.data.slice(3 + n * 11, 14 + n * 11));
+    const b = rx.got[i] = decodeBlock(f.data.slice(3 + n * size, 3 + (n + 1) * size));
     rx.count++;
     paint(i % w, i / w | 0, k => rgb(b.Y[k], b.mean[1], b.mean[2]));
   }
   $('bar').value = rx.count / (w * h);
-  if (Date.now() - rx.painted > 500) { conceal(); rx.painted = Date.now(); }
+  if (Date.now() - rx.painted > 300) render();
   clearTimeout(rxTimer);
   rxTimer = setTimeout(finish, 3000);
 }
 
 // ---- Send ----
 function dutyCheck() {
-  sent = sent.filter(t => Date.now() - t < 3600000);
-  const pct = sent.length * AIR / 36;
-  const loud = !$('ham').checked && +$('power').value > 0;
-  $('warn').textContent = loud ? `Above 1 mW on licence-free 433 MHz: stay under 10% duty cycle (last hour ${pct.toFixed(1)}%).` : '';
+  const now = Math.floor(Date.now() / 60000);
+  for (const m in used) if (now - m >= 60) delete used[m];
+  const seconds = Object.values(used).reduce((x, n) => x + n, 0) * AIR, pct = seconds / 36;
+  const loud = !$('ham').checked && radio.pw > 0;
+  $('air').value = pct;
+  $('air').classList.toggle('hot', pct > 8);
+  $('airtext').textContent = `${seconds.toFixed(1)} s in the last hour, ${pct.toFixed(1)}% of time` + (loud ? ' (limit 10%)' : '');
   return !loud || pct < 10;
 }
 async function identify() {
@@ -169,12 +302,14 @@ async function identify() {
   await sleep(30);
 }
 async function sendPicture() {
-  const file = $('file').files[0];
-  if (!writer || busy) return;
+  const file = picked;
+  const loop = $('loop').checked;
+  if ((!writer && !loop) || busy) return;
   if (!file) return log('Choose a picture first');
   if ($('ham').checked && !$('call').value.trim()) return log('HAM mode needs your callsign');
-  if (!dutyCheck()) return log('Not sent: 10% duty cycle reached. Lower the power or wait.');
-  busy = true; stop = false; $('stop').hidden = false;
+  if (!loop && !dutyCheck()) return log('Not sent: 10% duty cycle reached. Lower the power or wait.');
+  busy = true; stop = false; txStart = Date.now(); txBytes = 0; $('bar').classList.toggle('bad', false);
+  const type = +$('quality').value || PIC, per = type === SHARP ? 1 : 2; $('stop').hidden = false;
   try {
     const bmp = await createImageBitmap(file), k = +$('size').value / Math.max(bmp.width, bmp.height);
     const w = Math.max(1, Math.round(bmp.width * k / 8)), h = Math.max(1, Math.round(bmp.height * k / 8));
@@ -182,47 +317,120 @@ async function sendPicture() {
     ctx.drawImage(bmp, 0, 0, c.width, c.height);
     const px = ctx.getImageData(0, 0, c.width, c.height).data;
     const at = order(w * h), blocks = [];
-    for (let i = 0; i < w * h; i++) blocks[i] = encodeBlock(px, c.width, i % w, i / w | 0);
-    const id = Math.random() * 256 | 0, packets = Math.ceil(w * h / 2), total = packets * +$('passes').value;
+    for (let i = 0; i < w * h; i++) {
+      blocks[i] = encodeBlock(px, c.width, i % w, i / w | 0, type);
+      if (i % 200 === 199) await sleep(0);    // keep the page responsive
+    }
+    const id = Math.random() * 256 | 0, packets = Math.ceil(w * h / per), total = packets * +$('passes').value;
     await identify();
     for (let n = 0; n < total && !stop; n++) {
       const p = n % packets, data = new Uint8Array(25);
       data.set([id, w, h]);
-      data.set(blocks[at(p * 2)], 3);
-      if (p * 2 + 1 < w * h) data.set(blocks[at(p * 2 + 1)], 14);
-      await transmit(PIC, p, data);
-      sent.push(Date.now());
+      for (let m = 0; m < per && p * per + m < w * h; m++) data.set(blocks[at(p * per + m)], 3 + m * LEN[type]);
+      await transmit(type, p, data);
+      stats.sent++; txBytes += 22;
       $('bar').value = (n + 1) / total;
       if (n % 100 === 0 && !dutyCheck()) { log('Stopped at the duty-cycle limit'); break; }
-      await sleep(25);     // the modem cannot queue more
+      await sleep(Math.max(+$('gap').value || 15, 15, 320000 / (+$('baud').value || 115200) + 10));
     }
     await identify();
     log('Picture sent');
+    $('clock').textContent = `Sent in ${clock(Date.now() - txStart)}, ${rate(txBytes, Date.now() - txStart)}`;
   } catch (e) { log(e.message); }
   busy = false; $('stop').hidden = true; dutyCheck();
 }
+// ---- Picking a picture, time estimate, remembered settings ----
+let picked;
+for (let c = 108; c <= 122; c++) {
+  const o = document.createElement('option');
+  o.value = c; o.textContent = `${(422.4 + c / 10).toFixed(1)} MHz`; o.defaultSelected = c === 108;
+  $('ismch').append(o);
+}
+function estimate() {
+  const side = +$('size').value, n = Math.ceil(side * side * 0.75 / 64 / (+$('quality').value === SHARP ? 1 : 2)) * +$('passes').value;
+  $('est').textContent = `About ${Math.ceil(n * ((+$('gap').value || 15) + 3) / 1000)} s to send a 4:3 picture`;
+}
+function pick(file) {
+  if (!file || !file.type.startsWith('image/')) return;
+  picked = file;
+  $('preview').src = URL.createObjectURL(file);
+  $('preview').hidden = false;
+  $('send').disabled = !writer && !$('loop').checked;
+}
+$('file').onchange = () => pick($('file').files[0]);
+$('drop').ondragover = e => { e.preventDefault(); $('drop').classList.add('over'); };
+$('drop').ondragleave = () => $('drop').classList.remove('over');
+$('drop').ondrop = e => { e.preventDefault(); $('drop').classList.remove('over'); pick(e.dataTransfer.files[0]); };
+$('loop').onchange = () => { $('send').disabled = !writer && !$('loop').checked; };
+for (const id of ['baud', 'size', 'quality', 'passes', 'gap', 'power', 'call', 'ismch', 'every', 'freq']) {
+  try { const v = localStorage.getItem('sstv-' + id); if (v !== null) $(id).value = v; } catch {}
+  $(id).addEventListener('change', () => { try { localStorage.setItem('sstv-' + id, $(id).value); } catch {} estimate(); });
+}
+estimate();
+if (!$('ismch').value) $('ismch').value = 108;
+if (!$('freq').value) $('freq').value = 116;
+$('rawch').disabled = true;
+$('ver').textContent = 'v' + VERSION;
+configure();
+setInterval(tick, 250);
+$('foot').textContent = `NRF905 SSTV ${VERSION}, free and open source.\nExperimental, no warranty: you are responsible for what you transmit.`;
+$('big').onclick = e => { if (e.target === $('big')) $('big').close(); };
+try { Object.assign(used, JSON.parse(localStorage.getItem('sstv-air') || '{}')); } catch {}
+setInterval(() => { dutyCheck(); try { localStorage.setItem('sstv-air', JSON.stringify(used)); } catch {} }, 1000);
+setInterval(() => { $('stats').textContent = `Sent ${stats.sent}, received ${stats.good}, dropped on purpose ${stats.dropped}, unreadable bytes ${stats.junk}`; }, 1000);
 $('send').onclick = sendPicture;
 $('stop').onclick = () => { stop = true; $('beacon').checked = false; };
 $('beacon').onchange = () => { lastBeacon = 0; };
+// Listen before talk: clear after 5 s without incoming data.
+function channelClear() { return Date.now() - lastData > 5000 && !(rx && !rx.done); }
 setInterval(() => {
   if (!$('beacon').checked || busy || !writer) return;
   if (Date.now() - lastBeacon < Math.max(1, +$('every').value) * 60000) return;
   lastBeacon = Date.now();
+  if (!channelClear()) {
+    log('Beacon held: data is coming in');
+    lastBeacon = Date.now() - Math.max(1, +$('every').value) * 60000 + 10000 + Math.random() * 10000;
+    return;
+  }
   sendPicture();
 }, 1000);
 
+// ---- Status bar, timer, debug packets ----
+function mhz() { return ((422.4 + radio.ch / 10) * (1 + radio.hf)).toFixed(1); }
+function rate(bytes, ms) { return `${(bytes / Math.max(ms, 1)).toFixed(2)} kB/s`; }
+function lost() { return Math.max(0, Math.round(100 * (1 - rx.seen / rx.expected))); }
+function clock(ms) { return `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`; }
+function status() {
+  $('ismopts').hidden = $('ham').checked;
+  $('sfreq').textContent = `${mhz()} MHz ${$('override').checked ? '(override)' : ''}`;
+}
+function tick() {
+  if (busy) $('clock').textContent = `Sending ${clock(Date.now() - txStart)}, ${rate(txBytes, Date.now() - txStart)}`;
+  else if (rx && !rx.done) $('clock').textContent = `Receiving ${clock(Date.now() - rx.start)}, ${rate(rx.bytes, Date.now() - rx.start)}, ${lost()}% lost`;
+}
+$('gear').onclick = () => $('settings').showModal();
+$('override').onchange = () => {
+  $('owarn').hidden = !$('override').checked;
+  $('rawch').disabled = !$('override').checked;
+  $('beacon').checked = false;
+  configure();
+};
 // ---- Modem ----
 async function configure() {
   document.body.classList.toggle('ham', $('ham').checked);
   $('hamopts').hidden = !$('ham').checked;
   dutyCheck();
-  if (!writer || busy) return;
-  const ch = $('ham').checked ? +$('freq').value : 108;
+  if (busy) return;
+  const ch = $('override').checked ? +$('rawch').value & 255
+    : $('ham').checked ? +$('freq').value : Math.max(108, Math.min(122, +$('ismch').value || 108));
+  radio = { ch, pw: +$('power').value, hf: 0 };
+  status();
+  if (!writer) return;
   const ok = new Promise(r => { confirmed = () => r(true); setTimeout(r, 600, false); });
-  await transmit(CFG, 0, [ch, +$('power').value]);
-  log(await ok ? `Modem set to ${(422.4 + ch / 10).toFixed(1)} MHz` : 'Modem did not confirm settings. Flash the patched firmware.');
+  await transmit(CFG, 0, [radio.ch, radio.pw]);
+  log(await ok ? `Modem set to ${mhz()} MHz` : 'Modem did not confirm settings. Flash the patched firmware.');
 }
-for (const id of ['ham', 'freq', 'power', 'call']) $(id).onchange = configure;
+for (const id of ['ham', 'freq', 'power', 'call', 'ismch', 'rawch']) $(id).onchange = configure;
 function crc16(d) {
   let c = 0xFFFF;
   for (const b of d) { c ^= b << 8; for (let i = 0; i < 8; i++) c = (c & 0x8000 ? (c << 1) ^ 0x1021 : c << 1) & 0xFFFF; }
@@ -234,30 +442,47 @@ async function transmit(kind, seq = 0, data = []) {
   f.set(data, 5);
   const c = crc16(f.subarray(0, 30));
   f.set([c & 255, c >> 8], 30);
+  if ($('loop').checked) return feed(f);
   await writer.write(f);
+  if (kind !== CFG) { const m = Math.floor(Date.now() / 60000); used[m] = (used[m] || 0) + 1; }
 }
 async function feed(bytes) {
+  lastData = Date.now();
   buf.push(...bytes);
   while (buf.length >= FRAME) {
     const ok = buf[0] === 0xA5 && buf[4] <= CHUNK && crc16(buf.slice(0, 30)) === (buf[30] | buf[31] << 8);
-    if (!ok) { buf.shift(); continue; }
+    if (!ok) { buf.shift(); stats.junk++; continue; }
     const f = buf.splice(0, FRAME);
     await handle({ kind: f[1], seq: f[2] | f[3] << 8, data: f.slice(5, 5 + f[4]) });
   }
 }
+let link;   // the open serial port and its reader
+async function disconnect() {
+  if (!link) return;
+  const { port, reader, out } = link;
+  link = null; stop = true; $('beacon').checked = false;
+  while (busy) await sleep(50);
+  writer = null;
+  try { await reader.cancel(); reader.releaseLock(); out.releaseLock(); await port.close(); } catch (e) { log(e.message); }
+  $('connect').textContent = 'Connect modem'; $('connect').classList.remove('off'); $('baud').disabled = false;
+  $('send').disabled = !$('loop').checked;
+  log('Modem disconnected');
+}
 $('connect').onclick = async () => {
+  if (link) return disconnect();
   if (!navigator.serial) return log('This browser has no Web Serial. Use Chrome or Edge.');
   try {
     const port = await navigator.serial.requestPort();
-    await port.open({ baudRate: 115200 });
-    writer = port.writable.getWriter();
-    const reader = port.readable.getReader();
+    await port.open({ baudRate: +$('baud').value || 115200 });
+    const out = port.writable.getWriter(), reader = port.readable.getReader();
+    link = { port, reader, out }; writer = out;
     // Reading must run while we wait for the modem's answers.
     (async () => {
       try { for (;;) { const { value, done } = await reader.read(); if (done) break; await feed(value); } }
-      catch (e) { log('Modem disconnected: ' + e.message); }
+      catch (e) { log(e.message); }
+      if (link && link.port === port) disconnect();   // unplugged
     })();
-    $('connect').disabled = true; $('send').disabled = false;
+    $('connect').textContent = 'Disconnect'; $('connect').classList.add('off'); $('baud').disabled = true; $('send').disabled = false;
     await configure();
   } catch (e) { log(e.message); }
 };
