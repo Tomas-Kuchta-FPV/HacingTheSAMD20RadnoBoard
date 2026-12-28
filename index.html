@@ -3,6 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NRF905 SSTV</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a6aa1'/%3E%3Cg fill='none' stroke='%23ffd93b' stroke-width='2.6' stroke-linecap='round'%3E%3Cpath d='M16 13V27M10 6q-5 6 0 12M22 6q5 6 0 12'/%3E%3C/g%3E%3Ccircle cx='16' cy='12' r='3.4' fill='%23ffd93b'/%3E%3C/svg%3E">
 <style>
 :root { --sea:#0a6aa1; --deep:#05314d; --banana:#ffd93b; --bg:#e6f3f9; --card:#fff; --ink:#05314d; --line:#bfdcea; }
 @media (prefers-color-scheme: dark) { :root { color-scheme:dark; --bg:#031a2a; --card:#0a2e48; --ink:#e8f5fc; --line:#1c4e70; } }
@@ -72,6 +73,7 @@ progress#bar.bad { accent-color:#e53935; }
 <main>
 <section>
   <h2>Receiving</h2>
+  <b id="from"></b>
   <canvas id="view" width="320" height="240" aria-label="Incoming picture"></canvas>
   <progress id="bar" value="0" max="1"></progress>
   <div id="clock">Idle</div>
@@ -80,7 +82,7 @@ progress#bar.bad { accent-color:#e53935; }
 </section>
 <section>
   <h2>Send a picture</h2>
-  <label id="drop"><span>Drop a picture here, or click to choose one</span><input type="file" id="file" accept="image/*"><img id="preview" alt="" hidden></label>
+  <label id="drop"><span>Drop or paste a picture, or click to choose one</span><input type="file" id="file" accept="image/*"><img id="preview" alt="" hidden></label>
   <label>Size <select id="size"><option value="160">160 px</option><option value="320" selected>320 px</option><option value="640">640 px</option></select></label>
   <label>Quality <select id="quality"><option value="11">Normal</option><option value="12">Sharp (twice as long)</option></select></label>
   <label>Passes <select id="passes"><option>1</option><option selected>2</option><option>3</option></select></label>
@@ -126,14 +128,14 @@ progress#bar.bad { accent-color:#e53935; }
   <form method="dialog"><span id="bigtext"></span> <button>Close</button></form>
 </dialog>
 <script>
-const VERSION = '0.6.7';
+const VERSION = '0.6.9';
 let lastData = Date.now();      // last time the modem delivered anything
 const FRAME = 32, CHUNK = 25, CFG = 9, ID = 10, PIC = 11;
 const AIR = 0.0063;          // seconds on air per packet
 const $ = id => document.getElementById(id);
 const log = t => { $('msg').textContent = t; $('log').textContent = t + '\n' + $('log').textContent; };
 const enc = new TextEncoder(), sleep = ms => new Promise(r => setTimeout(r, ms));
-let writer, confirmed, busy = false, stop = false, rx = null, buf = [], rxTimer, heard = '', used = {}, radio = { ch: 108, pw: 0, hf: 0 }, txStart = 0, txBytes = 0, lastBeacon = 0;
+let writer, confirmed, busy = false, stop = false, rx = null, buf = [], rxTimer, heard = '', heardAt = 0, used = {}, radio = { ch: 108, pw: 0, hf: 0 }, txStart = 0, txBytes = 0, lastBeacon = 0;
 
 // ---- Codec: each 8x8 block is 11 bytes and decodes on its own ----
 const COS = [...Array(8)].map((_, u) => [...Array(8)].map((_, x) => Math.sqrt((u ? 2 : 1) / 8) * Math.cos((2 * x + 1) * u * Math.PI / 16)));
@@ -216,14 +218,15 @@ function conceal() {        // guess missing blocks from their neighbours
   }
   known.forEach((m, i) => { if (m && !got[i]) paint(i % w, i / w | 0, () => rgb(...m)); });
 }
+function showFrom() { $('from').textContent = rx.call ? `From ${rx.call}` : ''; }
 function finish() {
   clearTimeout(rxTimer);
   if (!rx || rx.done) return;
   rx.done = true;
   render();
   $('clock').textContent = `Received in ${clock(rx.last - rx.start)}, ${rate(rx.bytes, rx.last - rx.start)}, ${lost()}% lost`;
-  const label = `${heard} ${Math.round(100 * rx.count / rx.got.length)}%`.trim();
-  $('view').toBlob(blob => keep({ time: Date.now(), label, blob }));
+  const label = `${Math.round(100 * rx.count / rx.got.length)}%`, call = rx.call;
+  $('view').toBlob(blob => keep({ time: Date.now(), label, call, blob }));
 }
 // ---- Gallery, kept in the browser's IndexedDB ----
 let db;
@@ -232,12 +235,14 @@ function show(item) {
   img.src = a.href = URL.createObjectURL(item.blob);
   img.alt = 'Received picture ' + item.label;
   img.tabIndex = 0;
-  img.onclick = () => { $('bigimg').src = img.src; $('bigtext').textContent = `${item.label}, ${new Date(item.time).toLocaleString()}`; $('big').showModal(); };
+  img.onclick = () => { $('bigimg').src = img.src; $('bigtext').textContent = `${item.call ? item.call + ', ' : ''}${item.label}, ${new Date(item.time).toLocaleString()}`; $('big').showModal(); };
   img.onkeydown = e => { if (e.key === 'Enter') img.onclick(); };
   a.download = `sstv_${item.time}.png`; a.textContent = 'Save ';
   del.textContent = 'Delete';
   del.onclick = () => { if (db) db.transaction('p', 'readwrite').objectStore('p').delete(item.time); fig.remove(); };
-  fig.append(img, item.label + ' ', a, del);
+  const who = document.createElement('b');
+  who.textContent = item.call ? `From ${item.call}` : 'No callsign';
+  fig.append(img, who, item.label + ' ', a, del);
   $('bank').prepend(fig);
 }
 function keep(item) {
@@ -251,7 +256,9 @@ try {
 } catch { log('Gallery will not be saved in this browser'); }
 async function handle(f) {
   if (f.kind === CFG && confirmed) return confirmed();
-  if (f.kind === ID) { heard = new TextDecoder().decode(new Uint8Array(f.data)).replace('DE ', ''); return log('Station: ' + heard); }
+  if (f.kind === ID) { heard = new TextDecoder().decode(new Uint8Array(f.data)).replace('DE ', ''); heardAt = Date.now();
+    if (rx && !rx.done) { rx.call = heard; showFrom(); }
+    return log('Station: ' + heard); }
   if (!AC[f.kind] || (busy && !$('loop').checked) || f.data.length !== 25) return;
   if (Math.random() * 100 < +$('loss').value) { stats.dropped++; return; }
   stats.good++;
@@ -261,7 +268,8 @@ async function handle(f) {
   const key = [id, w, h, f.kind].join();
   if (!rx || rx.key !== key) {
     finish();
-    rx = { start: Date.now(), bytes: 0, seen: 0, expected: 0, seq: -1, key, w, h, got: Array(w * h).fill(null), pix: new Uint8ClampedArray(w * h * 256), count: 0, at: order(w * h), painted: 0 };
+    rx = { call: Date.now() - heardAt < 10000 ? heard : '', start: Date.now(), bytes: 0, seen: 0, expected: 0, seq: -1, key, w, h, got: Array(w * h).fill(null), pix: new Uint8ClampedArray(w * h * 256), count: 0, at: order(w * h), painted: 0 };
+    showFrom();
     $('view').width = w * 8; $('view').height = h * 8;
   }
   rx.done = false;
@@ -298,7 +306,7 @@ function dutyCheck() {
   return !loud || pct < 10;
 }
 async function identify() {
-  if ($('ham').checked) await transmit(ID, 0, enc.encode('DE ' + $('call').value.trim().toUpperCase()).slice(0, CHUNK));
+  if ($('call').value.trim()) await transmit(ID, 0, enc.encode('DE ' + $('call').value.trim().toUpperCase()).slice(0, CHUNK));
   await sleep(30);
 }
 async function sendPicture() {
@@ -358,6 +366,10 @@ function pick(file) {
   $('send').disabled = !writer && !$('loop').checked;
 }
 $('file').onchange = () => pick($('file').files[0]);
+document.onpaste = e => {
+  const file = [...e.clipboardData.files].find(f => f.type.startsWith('image/'));
+  if (file) { e.preventDefault(); pick(file); }
+};
 $('drop').ondragover = e => { e.preventDefault(); $('drop').classList.add('over'); };
 $('drop').ondragleave = () => $('drop').classList.remove('over');
 $('drop').ondrop = e => { e.preventDefault(); $('drop').classList.remove('over'); pick(e.dataTransfer.files[0]); };
