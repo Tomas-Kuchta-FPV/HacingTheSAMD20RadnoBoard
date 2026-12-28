@@ -16,6 +16,14 @@ The journal might be unclear as I'm not a native english speaker and I didn't fe
 ## Reverse Engineering
 RE can be found in `ReverseEngineering.md`
 
+## Use cases
+### Foxhunting
+These is one simple problem though - and that is there isnt any way to know rssi. :(  
+### Sending images SSTV like
+It's actually working and the board is a serial modem with a web app for creating packets.  
+### Remote control
+It has a subG IC along with four buttons which is doable. But not that fun. :D  
+
 ## Building on linux (Specifically Fedora 43 KDE)
 
 ### Using MPLAB IDE
