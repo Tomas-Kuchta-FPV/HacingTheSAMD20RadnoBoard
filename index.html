@@ -60,6 +60,7 @@ dialog::backdrop { background:#021522dd; }
 footer { white-space:pre-line; text-align:center; font-size:.8rem; opacity:.7; padding:1rem; }
 #connect.off { background:#c62828; color:#fff; }
 progress#bar.bad { accent-color:#e53935; }
+#msg.err { color:#e53935; }
 </style>
 <header><div><h1>NRF905 SSTV</h1><small>Pictures over the radio, <span id="ver"></span></small></div><div class="btns"><button id="connect">Connect modem</button> <button id="gear">Settings</button></div>
 <div id="status"><label>Callsign <input id="call" placeholder="OK1ABC" size="8" autocomplete="off"></label>
@@ -78,6 +79,7 @@ progress#bar.bad { accent-color:#e53935; }
   <progress id="bar" value="0" max="1"></progress>
   <div id="clock">Idle</div>
   <h2>Gallery</h2>
+  <label><button id="clear">Clear gallery</button></label>
   <div id="bank"></div>
 </section>
 <section>
@@ -86,6 +88,7 @@ progress#bar.bad { accent-color:#e53935; }
   <label>Size <select id="size"><option value="160">160 px</option><option value="320" selected>320 px</option><option value="640">640 px</option></select></label>
   <label>Quality <select id="quality"><option value="11">Normal</option><option value="12">Sharp (twice as long)</option></select></label>
   <label>Passes <select id="passes"><option>1</option><option selected>2</option><option>3</option></select></label>
+  <label><input type="checkbox" id="gray"> Grayscale (about twice as fast, softer)</label>
   <div id="est"></div>
   <div id="msg" role="status"></div>
   <label><button id="send" disabled>Send picture</button><button id="stop" hidden>Stop</button></label>
@@ -128,7 +131,7 @@ progress#bar.bad { accent-color:#e53935; }
   <form method="dialog"><span id="bigtext"></span> <button>Close</button></form>
 </dialog>
 <script>
-const VERSION = '0.6.9';
+const VERSION = '0.7.0';
 let lastData = Date.now();      // last time the modem delivered anything
 const FRAME = 32, CHUNK = 25, CFG = 9, ID = 10, PIC = 11;
 const AIR = 0.0063;          // seconds on air per packet
@@ -143,7 +146,8 @@ const ZIG = [...Array(64).keys()].sort((a, b) => {
   const d = k => (k >> 3) + (k & 7), along = k => d(k) % 2 ? k >> 3 : k & 7;
   return d(a) - d(b) || along(a) - along(b);
 });
-const SHARP = 12, AC = { [PIC]: 17, [SHARP]: 39 }, LEN = { [PIC]: 11, [SHARP]: 22 };
+const SHARP = 12, GRAY = 13, AC = { [PIC]: 17, [SHARP]: 39, [GRAY]: 8 }, LEN = { [PIC]: 11, [SHARP]: 22, [GRAY]: 5 };
+const PER = { [PIC]: 2, [SHARP]: 1, [GRAY]: 4 };
 const stats = { sent: 0, good: 0, junk: 0, dropped: 0 };
 const clamp = (v, max) => Math.max(0, Math.min(max, Math.round(v)));
 const step = i => i < 5 ? 6 : 4;
@@ -158,8 +162,7 @@ function encodeBlock(rgba, width, bx, by, type) {
   const out = new Uint8Array(LEN[type]); let pos = 0;
   const put = (v, n) => { while (n--) { out[pos >> 3] |= (v >> n & 1) << (7 - pos % 8); pos++; } };
   put(clamp(Y.reduce((a, b) => a + b) / 128, 127), 7);
-  put(clamp((cb / 64 + 128) / 4, 63), 6);
-  put(clamp((cr / 64 + 128) / 4, 63), 6);
+  if (type !== GRAY) { put(clamp((cb / 64 + 128) / 4, 63), 6); put(clamp((cr / 64 + 128) / 4, 63), 6); }
   ZIG.slice(1, 1 + AC[type]).forEach((z, i) => {
     let c = 0;
     for (let k = 0; k < 64; k++) c += Y[k] * COS[z >> 3][k >> 3] * COS[z & 7][k & 7];
@@ -168,11 +171,11 @@ function encodeBlock(rgba, width, bx, by, type) {
   });
   return out;
 }
-function decodeBlock(d) {
+function decodeBlock(d, type) {
   let pos = 0;
   const get = n => { let v = 0; while (n--) { v = v << 1 | (d[pos >> 3] >> (7 - pos % 8) & 1); pos++; } return v; };
-  const y = get(7) * 2, cb = get(6) * 4 - 128, cr = get(6) * 4 - 128;
-  const ac = ZIG.slice(1, d.length > 11 ? 40 : 18).map((z, i) => { const q = get(4) - 7; return [z, Math.sign(q) * q * q * step(i)]; });
+  const y = get(7) * 2, colour = type !== GRAY, cb = colour ? get(6) * 4 - 128 : 0, cr = colour ? get(6) * 4 - 128 : 0;
+  const ac = ZIG.slice(1, 1 + AC[type]).map((z, i) => { const q = get(4) - 7; return [z, Math.sign(q) * q * q * step(i)]; });
   const Y = [...Array(64)].map((_, k) => ac.reduce((s, [z, c]) => s + c * COS[z >> 3][k >> 3] * COS[z & 7][k & 7], y));
   return { Y, mean: [y, cb, cr] };
 }
@@ -245,6 +248,17 @@ function show(item) {
   fig.append(img, who, item.label + ' ', a, del);
   $('bank').prepend(fig);
 }
+$('clear').onclick = () => {      // second click confirms
+  const b = $('clear');
+  if (b.textContent === 'Clear gallery') {
+    b.textContent = 'Click again to delete all';
+    setTimeout(() => { b.textContent = 'Clear gallery'; }, 3000);
+    return;
+  }
+  if (db) db.transaction('p', 'readwrite').objectStore('p').clear();
+  $('bank').replaceChildren();
+  b.textContent = 'Clear gallery';
+};
 function keep(item) {
   if (db) db.transaction('p', 'readwrite').objectStore('p').put(item);
   show(item);
@@ -258,11 +272,11 @@ async function handle(f) {
   if (f.kind === CFG && confirmed) return confirmed();
   if (f.kind === ID) { heard = new TextDecoder().decode(new Uint8Array(f.data)).replace('DE ', ''); heardAt = Date.now();
     if (rx && !rx.done) { rx.call = heard; showFrom(); }
-    return log('Station: ' + heard); }
+    return; }
   if (!AC[f.kind] || (busy && !$('loop').checked) || f.data.length !== 25) return;
   if (Math.random() * 100 < +$('loss').value) { stats.dropped++; return; }
   stats.good++;
-  const per = f.kind === SHARP ? 1 : 2, size = LEN[f.kind];
+  const per = PER[f.kind], size = LEN[f.kind];
   const [id, w, h] = f.data;
   if (!w || !h || w > 80 || h > 80) return;
   const key = [id, w, h, f.kind].join();
@@ -284,7 +298,7 @@ async function handle(f) {
     if (j >= w * h) break;
     const i = rx.at(j);
     if (rx.got[i]) continue;
-    const b = rx.got[i] = decodeBlock(f.data.slice(3 + n * size, 3 + (n + 1) * size));
+    const b = rx.got[i] = decodeBlock(f.data.slice(3 + n * size, 3 + (n + 1) * size), f.kind);
     rx.count++;
     paint(i % w, i / w | 0, k => rgb(b.Y[k], b.mean[1], b.mean[2]));
   }
@@ -306,8 +320,10 @@ function dutyCheck() {
   return !loud || pct < 10;
 }
 async function identify() {
-  if ($('call').value.trim()) await transmit(ID, 0, enc.encode('DE ' + $('call').value.trim().toUpperCase()).slice(0, CHUNK));
-  await sleep(30);
+  for (let n = 0; n < 2 && $('call').value.trim(); n++) {
+    await transmit(ID, 0, enc.encode('DE ' + $('call').value.trim().toUpperCase()).slice(0, CHUNK));
+    await sleep(40);
+  }
 }
 async function sendPicture() {
   const file = picked;
@@ -317,7 +333,7 @@ async function sendPicture() {
   if ($('ham').checked && !$('call').value.trim()) return log('HAM mode needs your callsign');
   if (!loop && !dutyCheck()) return log('Not sent: 10% duty cycle reached. Lower the power or wait.');
   busy = true; stop = false; txStart = Date.now(); txBytes = 0; $('bar').classList.toggle('bad', false);
-  const type = +$('quality').value || PIC, per = type === SHARP ? 1 : 2; $('stop').hidden = false;
+  const type = $('gray').checked ? GRAY : +$('quality').value || PIC, per = PER[type]; $('stop').hidden = false;
   try {
     const bmp = await createImageBitmap(file), k = +$('size').value / Math.max(bmp.width, bmp.height);
     const w = Math.max(1, Math.round(bmp.width * k / 8)), h = Math.max(1, Math.round(bmp.height * k / 8));
@@ -338,6 +354,7 @@ async function sendPicture() {
       await transmit(type, p, data);
       stats.sent++; txBytes += 22;
       $('bar').value = (n + 1) / total;
+      if (n % 50 === 49) { await sleep(40); await identify(); }
       if (n % 100 === 0 && !dutyCheck()) { log('Stopped at the duty-cycle limit'); break; }
       await sleep(Math.max(+$('gap').value || 15, 15, 320000 / (+$('baud').value || 115200) + 10));
     }
@@ -355,7 +372,7 @@ for (let c = 108; c <= 122; c++) {
   $('ismch').append(o);
 }
 function estimate() {
-  const side = +$('size').value, n = Math.ceil(side * side * 0.75 / 64 / (+$('quality').value === SHARP ? 1 : 2)) * +$('passes').value;
+  const side = +$('size').value, n = Math.ceil(side * side * 0.75 / 64 / PER[$('gray').checked ? GRAY : +$('quality').value || PIC]) * +$('passes').value;
   $('est').textContent = `About ${Math.ceil(n * ((+$('gap').value || 15) + 3) / 1000)} s to send a 4:3 picture`;
 }
 function pick(file) {
@@ -378,6 +395,7 @@ for (const id of ['baud', 'size', 'quality', 'passes', 'gap', 'power', 'call', '
   try { const v = localStorage.getItem('sstv-' + id); if (v !== null) $(id).value = v; } catch {}
   $(id).addEventListener('change', () => { try { localStorage.setItem('sstv-' + id, $(id).value); } catch {} estimate(); });
 }
+$('gray').onchange = () => { $('quality').disabled = $('gray').checked; estimate(); };
 estimate();
 if (!$('ismch').value) $('ismch').value = 108;
 if (!$('freq').value) $('freq').value = 116;
@@ -440,7 +458,9 @@ async function configure() {
   if (!writer) return;
   const ok = new Promise(r => { confirmed = () => r(true); setTimeout(r, 600, false); });
   await transmit(CFG, 0, [radio.ch, radio.pw]);
-  log(await ok ? `Modem set to ${mhz()} MHz` : 'Modem did not confirm settings. Flash the patched firmware.');
+  const good = await ok;
+  $('msg').classList.toggle('err', !good);
+  log(good ? `Modem set to ${mhz()} MHz` : 'Modem is not answering. Check the wires.');
 }
 for (const id of ['ham', 'freq', 'power', 'call', 'ismch', 'rawch']) $(id).onchange = configure;
 function crc16(d) {
@@ -468,6 +488,37 @@ async function feed(bytes) {
     await handle({ kind: f[1], seq: f[2] | f[3] << 8, data: f.slice(5, 5 + f[4]) });
   }
 }
+// Android's Web Serial often lists only Bluetooth, so drive the USB (CDC) port directly.
+async function usbSerial() {
+  const d = await navigator.usb.requestDevice({ filters: [] });
+  let closed = false;
+  return {
+    async open({ baudRate }) {
+      await d.open();
+      if (!d.configuration) await d.selectConfiguration(1);
+      const find = c => d.configuration.interfaces.find(i => i.alternate.interfaceClass === c);
+      const ctl = find(2), data = find(10);
+      if (!ctl || !data) throw new Error('This USB device has no serial port');
+      await d.claimInterface(ctl.interfaceNumber);
+      await d.claimInterface(data.interfaceNumber);
+      const line = new Uint8Array([0, 0, 0, 0, 0, 0, 8]);
+      new DataView(line.buffer).setUint32(0, baudRate, true);
+      const set = { requestType: 'class', recipient: 'interface', index: ctl.interfaceNumber };
+      await d.controlTransferOut({ ...set, request: 0x20, value: 0 }, line);
+      await d.controlTransferOut({ ...set, request: 0x22, value: 3 });
+      const ep = dir => data.alternate.endpoints.find(e => e.direction === dir).endpointNumber;
+      const input = ep('in'), output = ep('out');
+      this.readable = { getReader: () => ({
+        read: async () => {
+          try { const r = await d.transferIn(input, 64); return { value: new Uint8Array(r.data.buffer), done: false }; }
+          catch (e) { if (closed) return { done: true }; throw e; }
+        },
+        cancel: async () => { closed = true; }, releaseLock() {} }) };
+      this.writable = { getWriter: () => ({ write: b => d.transferOut(output, b), releaseLock() {} }) };
+    },
+    close: () => d.close()
+  };
+}
 let link;   // the open serial port and its reader
 async function disconnect() {
   if (!link) return;
@@ -482,9 +533,10 @@ async function disconnect() {
 }
 $('connect').onclick = async () => {
   if (link) return disconnect();
-  if (!navigator.serial) return log('This browser has no Web Serial. Use Chrome or Edge.');
+  const android = /Android/i.test(navigator.userAgent) && navigator.usb;
+  if (!android && !navigator.serial) return log('This browser cannot open a modem. Use Chrome or Edge.');
   try {
-    const port = await navigator.serial.requestPort();
+    const port = android ? await usbSerial() : await navigator.serial.requestPort();
     await port.open({ baudRate: +$('baud').value || 115200 });
     const out = port.writable.getWriter(), reader = port.readable.getReader();
     link = { port, reader, out }; writer = out;
