@@ -131,13 +131,14 @@ progress#bar.bad { accent-color:#e53935; }
   <form method="dialog"><span id="bigtext"></span> <button>Close</button></form>
 </dialog>
 <script>
-const VERSION = '0.7.0';
+const VERSION = '0.8.1';
 let lastData = Date.now();      // last time the modem delivered anything
 const FRAME = 32, CHUNK = 25, CFG = 9, ID = 10, PIC = 11;
 const AIR = 0.0063;          // seconds on air per packet
 const $ = id => document.getElementById(id);
 const log = t => { $('msg').textContent = t; $('log').textContent = t + '\n' + $('log').textContent; };
-const enc = new TextEncoder(), sleep = ms => new Promise(r => setTimeout(r, ms));
+const enc = new TextEncoder(), sleep = ms => recording ? Promise.resolve() : new Promise(r => setTimeout(r, ms));
+let recording = null, isEsp = false;
 let writer, confirmed, busy = false, stop = false, rx = null, buf = [], rxTimer, heard = '', heardAt = 0, used = {}, radio = { ch: 108, pw: 0, hf: 0 }, txStart = 0, txBytes = 0, lastBeacon = 0;
 
 // ---- Codec: each 8x8 block is 11 bytes and decodes on its own ----
@@ -331,7 +332,7 @@ async function sendPicture() {
   if ((!writer && !loop) || busy) return;
   if (!file) return log('Choose a picture first');
   if ($('ham').checked && !$('call').value.trim()) return log('HAM mode needs your callsign');
-  if (!loop && !dutyCheck()) return log('Not sent: 10% duty cycle reached. Lower the power or wait.');
+  if (!loop && !recording && !dutyCheck()) return log('Not sent: 10% duty cycle reached. Lower the power or wait.');
   busy = true; stop = false; txStart = Date.now(); txBytes = 0; $('bar').classList.toggle('bad', false);
   const type = $('gray').checked ? GRAY : +$('quality').value || PIC, per = PER[type]; $('stop').hidden = false;
   try {
@@ -355,7 +356,7 @@ async function sendPicture() {
       stats.sent++; txBytes += 22;
       $('bar').value = (n + 1) / total;
       if (n % 50 === 49) { await sleep(40); await identify(); }
-      if (n % 100 === 0 && !dutyCheck()) { log('Stopped at the duty-cycle limit'); break; }
+      if (n % 100 === 0 && !recording && !dutyCheck()) { log('Stopped at the duty-cycle limit'); break; }
       await sleep(Math.max(+$('gap').value || 15, 15, 320000 / (+$('baud').value || 115200) + 10));
     }
     await identify();
@@ -378,6 +379,7 @@ function estimate() {
 function pick(file) {
   if (!file || !file.type.startsWith('image/')) return;
   picked = file;
+  if (isEsp && $('beacon').checked) saveBeacon();
   $('preview').src = URL.createObjectURL(file);
   $('preview').hidden = false;
   $('send').disabled = !writer && !$('loop').checked;
@@ -410,11 +412,16 @@ setInterval(() => { dutyCheck(); try { localStorage.setItem('sstv-air', JSON.str
 setInterval(() => { $('stats').textContent = `Sent ${stats.sent}, received ${stats.good}, dropped on purpose ${stats.dropped}, unreadable bytes ${stats.junk}`; }, 1000);
 $('send').onclick = sendPicture;
 $('stop').onclick = () => { stop = true; $('beacon').checked = false; };
-$('beacon').onchange = () => { lastBeacon = 0; };
+$('beacon').onchange = async () => {
+  lastBeacon = 0;
+  if (!isEsp) return;
+  if (!$('beacon').checked) return stopBeacon();
+  if (!await saveBeacon()) $('beacon').checked = false;
+};
 // Listen before talk: clear after 5 s without incoming data.
 function channelClear() { return Date.now() - lastData > 5000 && !(rx && !rx.done); }
 setInterval(() => {
-  if (!$('beacon').checked || busy || !writer) return;
+  if (isEsp || !$('beacon').checked || busy || !writer) return;   // the ESP runs its own
   if (Date.now() - lastBeacon < Math.max(1, +$('every').value) * 60000) return;
   lastBeacon = Date.now();
   if (!channelClear()) {
@@ -443,6 +450,7 @@ $('override').onchange = () => {
   $('owarn').hidden = !$('override').checked;
   $('rawch').disabled = !$('override').checked;
   $('beacon').checked = false;
+  if (isEsp) stopBeacon();
   configure();
 };
 // ---- Modem ----
@@ -474,6 +482,7 @@ async function transmit(kind, seq = 0, data = []) {
   f.set(data, 5);
   const c = crc16(f.subarray(0, 30));
   f.set([c & 255, c >> 8], 30);
+  if (recording) { recording.push(...f); return; }
   if ($('loop').checked) return feed(f);
   await writer.write(f);
   if (kind !== CFG) { const m = Math.floor(Date.now() / 60000); used[m] = (used[m] || 0) + 1; }
@@ -519,11 +528,60 @@ async function usbSerial() {
     close: () => d.close()
   };
 }
+// ---- Running from the ESP32: its UART is reached over HTTP ----
+const hex = b => [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+const post = async (url, body = '') => { const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body }); if (!r.ok) throw new Error('ESP refused: ' + await r.text()); };
+function espPort() {
+  let closed = false;
+  return {
+    async open() {
+      this.readable = { getReader: () => ({
+        read: async () => {
+          while (!closed) {
+            const t = await (await fetch('/read')).text();
+            if (t) return { value: Uint8Array.from(t.match(/../g), h => parseInt(h, 16)), done: false };
+            await sleep(30);
+          }
+          return { done: true };
+        },
+        cancel: async () => { closed = true; }, releaseLock() {} }) };
+      this.writable = { getWriter: () => ({ write: b => post('/write', hex(b)), releaseLock() {} }) };
+    },
+    async close() {}
+  };
+}
+async function saveBeacon() {
+  if (!writer || busy || !picked) return log('Connect the modem and choose a picture first');
+  if ($('override').checked) return log('Untick the out-of-range override first');
+  recording = [];
+  let data;
+  try { await transmit(CFG, 0, [radio.ch, radio.pw]); await sendPicture(); data = recording; }
+  finally { recording = null; }
+  if (stop || data.length <= 32) return;
+  // Keep licence-free beacons at or under 10% duty cycle.
+  const every = Math.max(1, +$('every').value || 5, $('ham').checked || !radio.pw ? 1 : Math.ceil(data.length / 32 * AIR * 10 / 60));
+  try {
+    await post('/beacon?every=0');
+    for (let i = 0; i < data.length; i += 1024) await post(`/store?first=${i ? 0 : 1}`, hex(data.slice(i, i + 1024)));
+    await post('/beacon?every=' + every);
+    log(`ESP beacon saved, repeats every ${every} min`);
+    return true;
+  } catch (e) { log(e.message); }
+}
+const stopBeacon = () => post('/beacon?every=0').then(() => log('ESP beacon stopped'), e => log(e.message));
+// On the ESP the saved beacon is a snapshot, so save it again when something changes.
+document.onchange = e => {
+  if (isEsp && $('beacon').checked && ['every', 'size', 'quality', 'passes', 'gray', 'power', 'call', 'ham', 'freq', 'ismch'].includes(e.target.id)) saveBeacon();
+};
+if (typeof fetch === 'function') fetch('/esp').then(r => r.text()).then(t => {
+  isEsp = t === 'sstv';
+  if (isEsp) fetch('/status').then(r => r.text()).then(m => { if (+m) { $('beacon').checked = true; $('every').value = +m; } });
+}).catch(() => {});
 let link;   // the open serial port and its reader
 async function disconnect() {
   if (!link) return;
   const { port, reader, out } = link;
-  link = null; stop = true; $('beacon').checked = false;
+  link = null; stop = true; if (!isEsp) $('beacon').checked = false;
   while (busy) await sleep(50);
   writer = null;
   try { await reader.cancel(); reader.releaseLock(); out.releaseLock(); await port.close(); } catch (e) { log(e.message); }
@@ -534,9 +592,9 @@ async function disconnect() {
 $('connect').onclick = async () => {
   if (link) return disconnect();
   const android = /Android/i.test(navigator.userAgent) && navigator.usb;
-  if (!android && !navigator.serial) return log('This browser cannot open a modem. Use Chrome or Edge.');
+  if (!isEsp && !android && !navigator.serial) return log('This browser cannot open a modem. Use Chrome or Edge.');
   try {
-    const port = android ? await usbSerial() : await navigator.serial.requestPort();
+    const port = isEsp ? espPort() : android ? await usbSerial() : await navigator.serial.requestPort();
     await port.open({ baudRate: +$('baud').value || 115200 });
     const out = port.writable.getWriter(), reader = port.readable.getReader();
     link = { port, reader, out }; writer = out;
