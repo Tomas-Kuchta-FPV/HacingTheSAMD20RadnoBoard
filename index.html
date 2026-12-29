@@ -61,6 +61,8 @@ footer { white-space:pre-line; text-align:center; font-size:.8rem; opacity:.7; p
 #connect.off { background:#c62828; color:#fff; }
 progress#bar.bad { accent-color:#e53935; }
 #msg.err { color:#e53935; }
+#alert { position:fixed; left:1rem; right:1rem; bottom:1rem; z-index:5; display:flex; gap:1rem; justify-content:space-between; align-items:center; background:#c62828; color:#fff; font-weight:700; padding:1rem 1.25rem; border-radius:1rem; box-shadow:0 .5rem 2rem #0008; }
+#alert[hidden] { display:none; }
 </style>
 <header><div><h1>NRF905 SSTV</h1><small>Pictures over the radio, <span id="ver"></span></small></div><div class="btns"><button id="connect">Connect modem</button> <button id="gear">Settings</button></div>
 <div id="status"><label>Callsign <input id="call" placeholder="OK1ABC" size="8" autocomplete="off"></label>
@@ -95,6 +97,7 @@ progress#bar.bad { accent-color:#e53935; }
   <label><input type="checkbox" id="beacon"> Beacon every <input id="every" type="number" min="1" value="5" style="width:4rem"> min</label>
 </section>
 </main>
+<div id="alert" role="alert" hidden><span id="alerttext"></span> <button id="alertclose">Dismiss</button></div>
 <div id="limits" popover>
   <h3>Licence-free (Czech VO-R/10, 433.05-434.79 MHz)</h3>
   <p>Up to 10 mW e.r.p. at 10% duty cycle or less, or 1 mW e.r.p. with no duty limit. -10 and -2 dBm are under 1 mW; antenna gain counts.</p>
@@ -131,14 +134,16 @@ progress#bar.bad { accent-color:#e53935; }
   <form method="dialog"><span id="bigtext"></span> <button>Close</button></form>
 </dialog>
 <script>
-const VERSION = '0.8.1';
+const VERSION = '0.9.0';
 let lastData = Date.now();      // last time the modem delivered anything
 const FRAME = 32, CHUNK = 25, CFG = 9, ID = 10, PIC = 11;
 const AIR = 0.0063;          // seconds on air per packet
 const $ = id => document.getElementById(id);
 const log = t => { $('msg').textContent = t; $('log').textContent = t + '\n' + $('log').textContent; };
 const enc = new TextEncoder(), sleep = ms => recording ? Promise.resolve() : new Promise(r => setTimeout(r, ms));
-let recording = null, isEsp = false;
+let recording = null, isEsp = false, busyAt = 0;
+const BUSY = 14;            // sent by the ESP when it drops our data
+function fail(text) { log(text); $('alerttext').textContent = text; $('alert').hidden = false; }
 let writer, confirmed, busy = false, stop = false, rx = null, buf = [], rxTimer, heard = '', heardAt = 0, used = {}, radio = { ch: 108, pw: 0, hf: 0 }, txStart = 0, txBytes = 0, lastBeacon = 0;
 
 // ---- Codec: each 8x8 block is 11 bytes and decodes on its own ----
@@ -270,6 +275,10 @@ try {
   open.onsuccess = () => { db = open.result; db.transaction('p').objectStore('p').getAll().onsuccess = e => e.target.result.forEach(show); };
 } catch { log('Gallery will not be saved in this browser'); }
 async function handle(f) {
+  if (f.kind === BUSY) {
+    busyAt = Date.now(); stop = true;
+    return fail('Not sent: the ESP modem is in use by Wi-Fi or its beacon. Wait a few seconds and try again.');
+  }
   if (f.kind === CFG && confirmed) return confirmed();
   if (f.kind === ID) { heard = new TextDecoder().decode(new Uint8Array(f.data)).replace('DE ', ''); heardAt = Date.now();
     if (rx && !rx.done) { rx.call = heard; showFrom(); }
@@ -360,9 +369,10 @@ async function sendPicture() {
       await sleep(Math.max(+$('gap').value || 15, 15, 320000 / (+$('baud').value || 115200) + 10));
     }
     await identify();
+    if (Date.now() - busyAt < Date.now() - txStart) throw new Error('the ESP modem was busy');
     log('Picture sent');
     $('clock').textContent = `Sent in ${clock(Date.now() - txStart)}, ${rate(txBytes, Date.now() - txStart)}`;
-  } catch (e) { log(e.message); }
+  } catch (e) { fail('Send failed: ' + e.message); }
   busy = false; $('stop').hidden = true; dutyCheck();
 }
 // ---- Picking a picture, time estimate, remembered settings ----
@@ -445,6 +455,7 @@ function tick() {
   if (busy) $('clock').textContent = `Sending ${clock(Date.now() - txStart)}, ${rate(txBytes, Date.now() - txStart)}`;
   else if (rx && !rx.done) $('clock').textContent = `Receiving ${clock(Date.now() - rx.start)}, ${rate(rx.bytes, Date.now() - rx.start)}, ${lost()}% lost`;
 }
+$('alertclose').onclick = () => { $('alert').hidden = true; };
 $('gear').onclick = () => $('settings').showModal();
 $('override').onchange = () => {
   $('owarn').hidden = !$('override').checked;
@@ -465,10 +476,12 @@ async function configure() {
   status();
   if (!writer) return;
   const ok = new Promise(r => { confirmed = () => r(true); setTimeout(r, 600, false); });
-  await transmit(CFG, 0, [radio.ch, radio.pw]);
+  try { await transmit(CFG, 0, [radio.ch, radio.pw]); } catch (e) { return fail(e.message); }
   const good = await ok;
   $('msg').classList.toggle('err', !good);
-  log(good ? `Modem set to ${mhz()} MHz` : 'Modem is not answering. Check the wires.');
+  if (!good && Date.now() - busyAt > 1000) fail('Modem is not answering. Check the wires.');
+  if (good) $('alert').hidden = true;
+  if (good) log( `Modem set to ${mhz()} MHz`);
 }
 for (const id of ['ham', 'freq', 'power', 'call', 'ismch', 'rawch']) $(id).onchange = configure;
 function crc16(d) {
@@ -566,7 +579,7 @@ async function saveBeacon() {
     await post('/beacon?every=' + every);
     log(`ESP beacon saved, repeats every ${every} min`);
     return true;
-  } catch (e) { log(e.message); }
+  } catch (e) { fail('Beacon not saved: ' + e.message); }
 }
 const stopBeacon = () => post('/beacon?every=0').then(() => log('ESP beacon stopped'), e => log(e.message));
 // On the ESP the saved beacon is a snapshot, so save it again when something changes.
@@ -602,10 +615,10 @@ $('connect').onclick = async () => {
     (async () => {
       try { for (;;) { const { value, done } = await reader.read(); if (done) break; await feed(value); } }
       catch (e) { log(e.message); }
-      if (link && link.port === port) disconnect();   // unplugged
+      if (link && link.port === port) { await disconnect(); fail('Lost the connection to the modem. Check the cable or Wi-Fi.'); }
     })();
     $('connect').textContent = 'Disconnect'; $('connect').classList.add('off'); $('baud').disabled = true; $('send').disabled = false;
     await configure();
-  } catch (e) { log(e.message); }
+  } catch (e) { if (e.name === 'NotFoundError') log('No port chosen'); else fail('Could not connect: ' + e.message); }
 };
 </script>

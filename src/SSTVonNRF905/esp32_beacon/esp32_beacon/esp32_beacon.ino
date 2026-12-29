@@ -1,4 +1,5 @@
-// ESP32-C3 SuperMini: serves the SSTV web app and replays a saved beacon.
+// ESP32-C3 SuperMini: serves the SSTV web app, replays a saved beacon
+// and passes USB serial through to the modem.
 // Board "ESP32C3 Dev Module", USB CDC On Boot enabled.
 #include <WiFi.h>
 #include <WebServer.h>
@@ -17,6 +18,37 @@ String rxHex;              // bytes from the modem, waiting for the browser
 File beacon;               // open while a beacon is being transmitted
 uint32_t everyMin = 0, lastRun = 0, lastRx = 0, lastFrame = 0;
 
+// Latch: one sender owns the modem until it has been quiet for LATCH_MS.
+#define LATCH_MS 3000
+enum Source { NOBODY, USB_HOST, WIFI_HOST };
+Source owner = NOBODY;
+uint32_t latchedAt = 0;
+
+bool latched() { return owner != NOBODY && millis() - latchedAt < LATCH_MS; }
+
+bool claim(Source who) {
+  if (beacon || (latched() && owner != who)) return false;
+  owner = who;
+  latchedAt = millis();
+  return true;
+}
+
+// Tell the USB side that its data was dropped (a normal 32-byte app frame, type 14).
+void sendBusy() {
+  static uint32_t last = 0;
+  if (millis() - last < 500) return;
+  last = millis();
+  uint8_t f[32] = {0xA5, 14};
+  uint16_t crc = 0xFFFF;
+  for (int i = 0; i < 30; i++) {
+    crc ^= f[i] << 8;
+    for (int b = 0; b < 8; b++) crc = crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1;
+  }
+  f[30] = crc & 255;
+  f[31] = crc >> 8;
+  Serial.write(f, sizeof f);
+}
+
 int nibble(char c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
 
 size_t fromHex(const String &in, uint8_t *out, size_t max) {
@@ -33,6 +65,8 @@ void handleBody(Print &to) {
 }
 
 void setup() {
+  Serial.setRxBufferSize(4096);        // USB passthrough to the modem
+  Serial.setTxTimeoutMs(0);            // never stall when no computer is listening
   Serial.begin(115200);
   Serial1.setRxBufferSize(4096);
   Serial1.begin(115200, SERIAL_8N1, MODEM_RX, MODEM_TX);
@@ -52,8 +86,8 @@ void setup() {
   server.on("/status", [] { server.send(200, "text/plain", String(everyMin)); });
   server.on("/read", [] { server.send(200, "text/plain", rxHex); rxHex = ""; });
   server.on("/write", HTTP_POST, [] {
-    if (beacon) server.send(503, "text/plain", "beacon is transmitting");
-    else handleBody(Serial1);
+    if (claim(WIFI_HOST)) handleBody(Serial1);
+    else server.send(503, "text/plain", beacon ? "beacon is transmitting" : "USB is using the modem");
   });
   server.on("/store", HTTP_POST, [] {
     File f = LittleFS.open("/beacon.bin", server.arg("first") == "1" ? "w" : "a");
@@ -74,17 +108,31 @@ void setup() {
 void loop() {
   server.handleClient();
 
-  while (Serial1.available()) {
-    char two[3];
-    snprintf(two, sizeof two, "%02x", Serial1.read());
-    if (rxHex.length() > 8192) rxHex = "";   // nobody is reading
-    rxHex += two;
+  uint8_t chunk[256];
+  // Modem -> USB and Wi-Fi
+  size_t n = min((size_t)Serial1.available(), sizeof chunk);
+  if (n) {
+    n = Serial1.read(chunk, n);
+    Serial.write(chunk, n);
+    if (rxHex.length() > 8192) rxHex = "";   // nobody is reading over Wi-Fi
+    for (size_t i = 0; i < n; i++) {
+      char two[3];
+      snprintf(two, sizeof two, "%02x", chunk[i]);
+      rxHex += two;
+    }
     lastRx = millis();
+  }
+  // USB -> modem (dropped while Wi-Fi or the beacon holds it)
+  n = min((size_t)Serial.available(), sizeof chunk);
+  if (n) {
+    n = Serial.read(chunk, n);
+    if (claim(USB_HOST)) Serial1.write(chunk, n);
+    else sendBusy();
   }
 
   uint32_t now = millis();
   if (!beacon && everyMin && now - lastRun >= everyMin * 60000UL) {
-    if (now - lastRx < 5000) return;         // listen before talk
+    if (now - lastRx < 5000 || latched()) return;   // listen before talk
     beacon = LittleFS.open("/beacon.bin", "r");
     lastRun = now;
   }
