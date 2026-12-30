@@ -15,7 +15,7 @@ Open it in ardino IDE make sure it's the right dev board and enable `CDC on boot
 | GPIO20 | PA00 (TX) |
 | GPIO21 | PA01 (RX) |
 | GND | GND |
-| 3V3 | 3.3 V (only if the ESP powers it) |
+| 3V3 | 3.3 V |
 
 ### SDR - experimental
 ```shell
